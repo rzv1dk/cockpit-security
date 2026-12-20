@@ -1,0 +1,581 @@
+#!/usr/bin/python3
+"""Security for Cockpit: the root helper. It checks how well this server is locked down (SSH, firewall, automatic
+updates, sign-in protection, accounts, kernel protections and listening services) and reads the plugin's logs.
+Checking changes nothing. In an LXC container the kernel, AppArmor and audit checks are marked as managed by the
+host, because the container can't change them. Run by Cockpit as root, one command per call."""
+import datetime
+import fcntl
+import json
+import os
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+VERSION = "0.1.0"
+RUNNER = "/usr/local/sbin/cockpit-security-runner"
+ETC = Path("/etc/cockpit-security")
+STATE = Path("/var/lib/cockpit-security")
+LOGS = Path("/var/log/cockpit-security")
+RUN_ID = re.compile(r"^\d{8}T\d{6}Z-[0-9a-f]{8}$")
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LC_ALL": "C.UTF-8"}
+
+
+def ensure():
+    for d in (STATE, LOGS, ETC):
+        d.mkdir(parents=True, exist_ok=True, mode=0o750 if d != ETC else 0o755)
+        if d.is_symlink() or not d.is_dir():
+            raise RuntimeError(f"Unsafe managed directory: {d}")
+
+
+def write_json(path, value):
+    fd, name = tempfile.mkstemp(prefix=".tmp-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(value, f)
+            f.write("\n")
+        os.chmod(name, 0o600)
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def tool(argv, text=None, timeout=30):
+    """Run a command with the helper's fixed environment. A missing program gives an empty failed result."""
+    try:
+        return subprocess.run(argv, input=text, capture_output=True, text=True, timeout=timeout, env=ENV)
+    except (OSError, subprocess.TimeoutExpired):
+        return subprocess.CompletedProcess(argv, 127, "", "")
+
+
+def read(path, default=None):
+    """A text file, or default when it can't be read."""
+    try:
+        return Path(path).read_text(errors="replace")
+    except OSError:
+        return default
+
+
+def has_systemd():
+    return Path("/run/systemd/system").is_dir()
+
+
+def service_active(unit):
+    return has_systemd() and tool(["systemctl", "is-active", unit], timeout=10).stdout.strip() == "active"
+
+
+def package_installed(name):
+    return tool(["dpkg-query", "-W", "-f=${Status}", name], timeout=20).stdout.strip() == "install ok installed"
+
+
+def server_timezone():
+    zone = tool(["timedatectl", "show", "-p", "Timezone", "--value"], timeout=10).stdout.strip() if shutil.which("timedatectl") else ""
+    if not zone:
+        zone = (read("/etc/timezone") or "").strip()
+        if not zone:
+            try:
+                zone = os.readlink("/etc/localtime").split("zoneinfo/", 1)[1]
+            except (OSError, IndexError):
+                zone = ""
+    return zone if re.fullmatch(r"[A-Za-z0-9_+/-]{1,64}", zone or "") else "UTC"
+
+
+def acting_user():
+    """The Cockpit account behind this administrative request, for the change log."""
+    name = os.environ.get("SUDO_USER")
+    if not name and os.environ.get("PKEXEC_UID", "").isdigit():
+        try:
+            name = pwd.getpwuid(int(os.environ["PKEXEC_UID"])).pw_name
+        except KeyError:
+            name = None
+    return name or "an administrator"
+
+
+# ---------- Log retention: change records older than the chosen number of days are deleted (the same in every plugin) ----------
+KEEP_CHOICES = (7, 30, 90, 180, 365, 0)  # days; 0 keeps everything
+KEEP_DEFAULT = 90
+RECORD_NAME = re.compile(r"(\d{8}T\d{6}Z)-[0-9a-f]{8}")
+
+
+class LogSettingError(ValueError, RuntimeError):
+    """A refused log setting (a ValueError and a RuntimeError, so every helper reports it as a message)."""
+
+
+def keep_days():
+    try:
+        days = int((LOGS / ".keep-days").read_text().strip())
+    except (OSError, ValueError):
+        return KEEP_DEFAULT
+    return days if days in KEEP_CHOICES else KEEP_DEFAULT
+
+
+def change_records(older_than_days=None):
+    """This plugin's change records (ID.json and ID.log), optionally only those older than a number of days."""
+    if not LOGS.is_dir():
+        return []
+    cutoff = None
+    if older_than_days:
+        cutoff = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=older_than_days)).strftime("%Y%m%dT%H%M%SZ")
+    found = []
+    for path in LOGS.iterdir():
+        match = RECORD_NAME.fullmatch(path.stem)
+        if match and path.suffix in (".json", ".log") and not path.is_symlink() and path.is_file() and (cutoff is None or match.group(1) < cutoff):
+            found.append(path)
+    return sorted(found)
+
+
+def remove_records(paths):
+    removed = set()
+    for path in paths:
+        try:
+            path.unlink()
+            removed.add(path.stem)
+        except OSError:
+            pass
+    return len(removed)
+
+
+def prune_logs():
+    """Delete records older than the retention setting; run after each new record, so the folder never grows forever."""
+    days = keep_days()
+    return remove_records(change_records(days)) if days else 0
+
+
+def logs_info():
+    return {"keepDays": keep_days(), "choices": list(KEEP_CHOICES), "records": len({p.stem for p in change_records()})}
+
+
+def logs_keep(value):
+    if not str(value).isdigit() or int(value) not in KEEP_CHOICES:
+        raise LogSettingError("Keep logs for 7, 30, 90, 180 or 365 days, or 0 to keep them all.")
+    days = int(value)
+    LOGS.mkdir(parents=True, exist_ok=True, mode=0o750)
+    (LOGS / ".keep-days").write_text(f"{days}\n")
+    removed = prune_logs()
+    log_change("log retention changed", ("Keep logs for " + (f"{days} days" if days else "ever") + f". {removed} older records deleted."))
+    return {**logs_info(), "removed": removed}
+
+
+def logs_clear():
+    """Delete every change record of this plugin, then record that it was done (so clearing is never silent)."""
+    removed = remove_records(change_records())
+    log_change("logs cleared", f"{removed} records deleted.")
+    return {**logs_info(), "removed": removed}
+
+
+def log_change(action, details, area="Security"):
+    """Record a change in the change log (Updates' Logs reads it too), with who made it."""
+    ensure()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    ident = now.strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex[:8]
+    user = acting_user()
+    record = {"id": ident, "action": f"{area}: {action}", "started": now.isoformat(), "finished": now.isoformat(),
+              "status": "ok", "user": user}
+    with open(LOGS / (ident + ".log"), "x", encoding="utf-8") as log:
+        os.chmod(LOGS / (ident + ".log"), 0o600)
+        log.write(f"{action}\nBy: {user}\nAt: {now.astimezone().isoformat(timespec='seconds')}\n\n{details.rstrip()}\n")
+    write_json(LOGS / (ident + ".json"), record)
+    prune_logs()
+
+
+# ---------- Where this server runs ----------
+def environment():
+    """What kind of machine this is. In a container the kernel belongs to the host, so kernel checks are the host's job."""
+    virt = tool(["systemd-detect-virt", "--container"], timeout=10).stdout.strip() if shutil.which("systemd-detect-virt") else ""
+    if not virt or virt == "none":
+        marker = (read("/run/systemd/container") or "").strip()
+        environ = read("/proc/1/environ") or ""
+        match = re.search(r"(?:^|\x00)container=([A-Za-z0-9_-]+)", environ)
+        virt = marker or (match.group(1) if match else "none")
+    vm = ""
+    if virt == "none" and shutil.which("systemd-detect-virt"):
+        vm = tool(["systemd-detect-virt", "--vm"], timeout=10).stdout.strip()
+    release = dict(re.findall(r'^([A-Z_]+)="?([^"\n]*)"?$', read("/etc/os-release") or "", re.M))
+    return {"container": virt != "none", "virt": virt if virt != "none" else (vm if vm and vm != "none" else "none"),
+            "os": release.get("PRETTY_NAME", ""), "kernel": os.uname().release}
+
+
+# ---------- Checks ----------
+# Each check: id, area, title, status (pass, warn, fail, info or host), detail (what was found) and advice (how to fix it).
+def check(ident, area, title, status, detail, advice=""):
+    return {"id": ident, "area": area, "title": title, "status": status, "detail": detail, "advice": advice if status in ("warn", "fail") else ""}
+
+
+def sshd_config():
+    """sshd's effective settings (sshd -T), lower-case keys; None when no SSH server is installed."""
+    sshd = shutil.which("sshd", path=ENV["PATH"])
+    if not sshd:
+        return None
+    Path("/run/sshd").mkdir(mode=0o755, exist_ok=True)  # sshd -T refuses to run without its privilege separation folder
+    done = tool([sshd, "-T"], timeout=15)
+    settings = {}
+    for line in done.stdout.splitlines():
+        key, _, value = line.partition(" ")
+        settings.setdefault(key.lower(), value.strip())
+    return settings
+
+
+def ssh_checks(config):
+    area = "SSH"
+    if config is None:
+        return [check("ssh-server", area, "SSH server", "pass", "No SSH server is installed, so there's nothing to sign in to over SSH.")]
+    if not config:
+        return [check("ssh-server", area, "SSH server", "warn", "The SSH server's settings couldn't be read (sshd -T failed).",
+                      "Run sshd -t as root to find the error in /etc/ssh/sshd_config.")]
+    out = []
+    password = config.get("passwordauthentication", "yes")
+    out.append(check("ssh-passwords", area, "Password sign-in", "pass" if password == "no" else "fail",
+                     "Only SSH keys are accepted." if password == "no" else "SSH accepts passwords, which can be guessed.",
+                     "Set PasswordAuthentication no once your SSH key works."))
+    root = config.get("permitrootlogin", "prohibit-password")
+    root_status = "fail" if root == "yes" else "pass"
+    root_detail = {"no": "root can't sign in over SSH.", "yes": "root can sign in over SSH with a password.",
+                   "prohibit-password": "root can sign in over SSH with a key only.", "without-password": "root can sign in over SSH with a key only.",
+                   "forced-commands-only": "root can only run fixed commands over SSH."}.get(root, f"PermitRootLogin is {root}.")
+    out.append(check("ssh-root", area, "root sign-in", root_status, root_detail, "Set PermitRootLogin no (or prohibit-password)."))
+    empty = config.get("permitemptypasswords", "no")
+    out.append(check("ssh-empty", area, "Empty passwords", "fail" if empty == "yes" else "pass",
+                     "Accounts with no password can sign in." if empty == "yes" else "Accounts with no password can't sign in.",
+                     "Set PermitEmptyPasswords no."))
+    keyboard = config.get("kbdinteractiveauthentication", config.get("challengeresponseauthentication", "no"))
+    if keyboard == "yes" and password == "no":
+        out.append(check("ssh-keyboard", area, "Keyboard-interactive sign-in", "warn",
+                         "Keyboard-interactive sign-in is on, which can still ask for a password.",
+                         "Set KbdInteractiveAuthentication no unless you use one-time codes over SSH."))
+    try:
+        tries = int(config.get("maxauthtries", "6"))
+    except ValueError:
+        tries = 6
+    out.append(check("ssh-tries", area, "Attempts per connection", "pass" if tries <= 4 else "warn",
+                     f"{tries} attempts are allowed before a connection is dropped.", "Set MaxAuthTries 4 or lower."))
+    return out
+
+
+def ufw_status():
+    """(installed, active, incoming default) from `ufw status verbose`."""
+    if not shutil.which("ufw", path=ENV["PATH"]):
+        return False, False, ""
+    text = tool(["ufw", "status", "verbose"], timeout=20).stdout
+    active = bool(re.search(r"^Status:\s*active", text, re.M))
+    match = re.search(r"^Default:\s*(\w+)\s*\(incoming\)", text, re.M)
+    return True, active, match.group(1) if match else ""
+
+
+def firewall_checks(status):
+    installed, active, incoming = status
+    area = "Firewall"
+    if not installed:
+        return [check("firewall", area, "Firewall", "fail", "No firewall (ufw) is installed.", "Install and turn on the firewall in Network > Firewall.")]
+    out = [check("firewall", area, "Firewall", "pass" if active else "fail", "The firewall is on." if active else "The firewall is off.",
+                 "Turn on the firewall in Network > Firewall.")]
+    if active:
+        out.append(check("firewall-incoming", area, "New incoming connections", "pass" if incoming in ("deny", "reject") else "fail",
+                         f"New incoming connections are {incoming or 'unknown'} unless a rule allows them.",
+                         "Set the incoming default to deny in Network > Firewall, then allow only what's needed."))
+    return out
+
+
+def apt_value(name):
+    done = tool(["apt-config", "shell", "VALUE", name], timeout=15)
+    match = re.search(r"VALUE='([^']*)'", done.stdout)
+    return match.group(1) if match else ""
+
+
+def update_checks():
+    area = "Updates"
+    out = []
+    if not shutil.which("apt-get", path=ENV["PATH"]):
+        return [check("auto-updates", area, "Automatic security updates", "info", "This isn't a Debian or Ubuntu system, so automatic updates aren't checked.")]
+    installed = package_installed("unattended-upgrades")
+    enabled = installed and apt_value("APT::Periodic::Unattended-Upgrade") not in ("", "0")
+    out.append(check("auto-updates", area, "Automatic security updates", "pass" if enabled else "warn",
+                     "Security updates install automatically." if enabled
+                     else "unattended-upgrades isn't installed." if not installed else "unattended-upgrades is installed but turned off.",
+                     "Turn on automatic security updates in Updates > Settings, or run dpkg-reconfigure unattended-upgrades."))
+    if Path("/var/run/reboot-required").exists():
+        packages = sorted(set((read("/var/run/reboot-required.pkgs") or "").split()))
+        out.append(check("reboot", area, "Restart needed", "warn",
+                         "A restart is needed to finish installing updates" + (f" ({', '.join(packages[:5])})." if packages else "."),
+                         "Restart this server when convenient."))
+    else:
+        out.append(check("reboot", area, "Restart needed", "pass", "No restart is waiting."))
+    return out
+
+
+def signin_checks(ssh_installed):
+    area = "Sign-in protection"
+    if service_active("fail2ban"):
+        return [check("fail2ban", area, "Repeated failed sign-ins", "pass", "fail2ban is running and blocks addresses that keep failing to sign in.")]
+    installed = package_installed("fail2ban")
+    if not ssh_installed and not installed:
+        return [check("fail2ban", area, "Repeated failed sign-ins", "info", "fail2ban isn't installed. With no SSH server installed, there's less for it to protect.")]
+    return [check("fail2ban", area, "Repeated failed sign-ins", "warn",
+                  "fail2ban is installed but not running." if installed else "Nothing blocks addresses that keep failing to sign in.",
+                  "Install fail2ban (apt install fail2ban) and start it; its default jail protects SSH.")]
+
+
+def account_checks(passwd_text, shadow_text, sudoers):
+    area = "Accounts"
+    out = []
+    extra_root = [f[0] for f in (line.split(":") for line in (passwd_text or "").splitlines()) if len(f) > 3 and f[2] == "0" and f[0] != "root"]
+    out.append(check("uid0", area, "Extra administrator accounts", "fail" if extra_root else "pass",
+                     f"Besides root, {', '.join(extra_root)} {'has' if len(extra_root) == 1 else 'have'} full root rights (user ID 0)." if extra_root
+                     else "Only root has user ID 0.", "Give these accounts their own user ID, and use sudo for administration."))
+    if shadow_text is None:
+        out.append(check("empty-passwords", area, "Accounts without a password", "info", "/etc/shadow couldn't be read."))
+    else:
+        empty = [f[0] for f in (line.split(":") for line in shadow_text.splitlines()) if len(f) > 1 and f[1] == ""]
+        out.append(check("empty-passwords", area, "Accounts without a password", "fail" if empty else "pass",
+                         f"{', '.join(empty)} can sign in with no password." if empty else "Every account has a password or is locked.",
+                         "Set a password (passwd NAME) or lock the account (passwd -l NAME)."))
+    nopasswd = sorted({name for name, text in sudoers.items()
+                       if any("NOPASSWD" in line.split("#", 1)[0] for line in text.splitlines())})
+    out.append(check("sudo-nopasswd", area, "sudo without a password", "warn" if nopasswd else "pass",
+                     f"Some sudo rules don't ask for a password ({', '.join(nopasswd)})." if nopasswd else "sudo always asks for a password.",
+                     "Remove NOPASSWD from these rules unless a service needs it."))
+    return out
+
+
+def sudoers_files():
+    files = {"/etc/sudoers": read("/etc/sudoers", "")}
+    folder = Path("/etc/sudoers.d")
+    if folder.is_dir():
+        for path in sorted(folder.iterdir()):
+            if path.is_file() and not path.is_symlink() and "." not in path.name and not path.name.endswith("~"):
+                files[str(path)] = read(path, "")
+    return files
+
+
+KERNEL_MEMORY = (("kernel/randomize_va_space", "2", "address layout randomisation"),
+                 ("kernel/kptr_restrict", "1", "hidden kernel addresses"),
+                 ("kernel/dmesg_restrict", "1", "kernel log limited to administrators"))
+KERNEL_NETWORK = (("net/ipv4/tcp_syncookies", "1", "SYN flood protection"),
+                  ("net/ipv4/conf/all/accept_redirects", "0", "ignore ICMP redirects"),
+                  ("net/ipv4/conf/all/send_redirects", "0", "send no ICMP redirects"),
+                  ("net/ipv4/conf/all/rp_filter", "1", "drop spoofed source addresses"))
+
+
+def sysctl_value(key):
+    return (read(f"/proc/sys/{key}") or "").strip()
+
+
+def kernel_checks(container, value=sysctl_value):
+    area = "Kernel"
+    host = "Managed by the host. This is a container, so the kernel settings of the machine it runs on (such as a Proxmox host) apply."
+    out = []
+    for ident, title, settings in (("kernel-memory", "Memory protections", KERNEL_MEMORY), ("kernel-network", "Network protections", KERNEL_NETWORK)):
+        if container:
+            out.append(check(ident, area, title, "host", host))
+            continue
+        missing = []
+        for key, wanted, label in settings:
+            got = value(key)
+            ok = got != "" and (int(got) >= int(wanted) if key in ("kernel/kptr_restrict", "net/ipv4/conf/all/rp_filter") and got.isdigit() else got == wanted)
+            if not ok:
+                missing.append(f"{label} ({key.replace('/', '.')} is {got or 'unset'}, should be {wanted})")
+        out.append(check(ident, area, title, "warn" if missing else "pass", "Off: " + "; ".join(missing) + "." if missing else "All on.",
+                         "Set these in a file in /etc/sysctl.d and run sysctl --system."))
+    if container:
+        out.append(check("apparmor", area, "AppArmor", "host", host))
+        out.append(check("auditd", area, "System auditing", "host", host))
+        return out
+    apparmor = (read("/sys/module/apparmor/parameters/enabled") or "").strip() == "Y"
+    out.append(check("apparmor", area, "AppArmor", "pass" if apparmor else "warn",
+                     "AppArmor confines programs with their profiles." if apparmor else "AppArmor is off.",
+                     "Turn AppArmor on (it's on by default in Ubuntu); check the kernel command line for apparmor=0."))
+    audit = service_active("auditd")
+    out.append(check("auditd", area, "System auditing", "pass" if audit else "info",
+                     "auditd records security events." if audit else "auditd isn't running. It's optional, but records security-relevant events.",
+                     ""))
+    return out
+
+
+def listening_services():
+    """Ports that programs accept connections on from other machines: [{port, proto, process}]."""
+    done = tool(["ss", "-H", "-tulnp"], timeout=15)
+    found = {}
+    for line in done.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        proto, local = parts[0], parts[4]
+        address, _, port = local.rpartition(":")
+        address = address.strip("[]").split("%")[0]
+        if address in ("127.0.0.1", "::1") or address.startswith("127.") or not port.isdigit():
+            continue
+        match = re.search(r'users:\(\("([^"]+)"', line)
+        key = (int(port), proto)
+        found.setdefault(key, {"port": int(port), "proto": proto, "process": match.group(1) if match else ""})
+    return [found[k] for k in sorted(found)]
+
+
+def service_checks(listening):
+    names = ", ".join(f"{s['port']}/{s['proto']}{' (' + s['process'] + ')' if s['process'] else ''}" for s in listening[:12])
+    more = f" and {len(listening) - 12} more" if len(listening) > 12 else ""
+    return [check("listening", "Services", "Open to the network", "info",
+                  f"{len(listening)} port{'s' if len(listening) != 1 else ''} accept connections from other machines" + (f": {names}{more}." if listening else "."))]
+
+
+def checks():
+    env = environment()
+    ssh = sshd_config()
+    passwd = read("/etc/passwd", "")
+    shadow = read("/etc/shadow")
+    listening = listening_services()
+    items = [*ssh_checks(ssh), *firewall_checks(ufw_status()), *update_checks(), *signin_checks(ssh is not None),
+             *account_checks(passwd, shadow, sudoers_files()), *kernel_checks(env["container"]), *service_checks(listening)]
+    scored = [c for c in items if c["status"] in ("pass", "warn", "fail")]
+    summary = {status: sum(1 for c in items if c["status"] == status) for status in ("pass", "warn", "fail", "info", "host")}
+    summary["score"] = round(100 * summary["pass"] / len(scored)) if scored else 100
+    return {"at": int(time.time()), "environment": env, "summary": summary, "checks": items, "listening": listening,
+            "timezone": server_timezone()}
+
+
+# ---------- Logs: Security's own changes, failed sign-ins and addresses fail2ban blocked ----------
+LOG_HOURS = (1, 6, 24, 168, 720)
+
+
+def journal_json(args, limit):
+    done = tool(["journalctl", "--no-pager", "-o", "json", "-n", str(limit),
+                 "--output-fields=MESSAGE,UNIT,_SYSTEMD_UNIT,SYSLOG_IDENTIFIER", *args], timeout=60)
+    for line in done.stdout.splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        message = e.get("MESSAGE") or ""
+        if isinstance(message, list):
+            message = bytes(b for b in message if isinstance(b, int)).decode("utf-8", "replace")
+        e["MESSAGE"] = message
+        e["at"] = int(int(e.get("__REALTIME_TIMESTAMP", 0)) / 1e6)
+        yield e
+
+
+SIGNIN_FAILED = re.compile(r"(Failed password|Invalid user|authentication failure|Failed publickey)", re.I)
+FROM_ADDRESS = re.compile(r"from (\S+)")
+BAN = re.compile(r"\[(\S+)\]\s+(Ban|Unban)\s+(\S+)")
+
+
+FAIL2BAN_LOG = Path("/var/log/fail2ban.log")
+FAIL2BAN_LINE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
+
+
+def fail2ban_entries(since, text=None):
+    """Addresses fail2ban blocked and unblocked, from the end of its own log file (it doesn't log to the journal)."""
+    if text is None:
+        if FAIL2BAN_LOG.is_symlink() or not FAIL2BAN_LOG.is_file():
+            return []
+        with FAIL2BAN_LOG.open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 512 * 1024))
+            text = f.read().decode("utf-8", "replace")
+    out = []
+    for line in text.splitlines():
+        when, match = FAIL2BAN_LINE.match(line), BAN.search(line)
+        if not when or not match:
+            continue
+        try:
+            at = int(time.mktime(time.strptime(when.group(1), "%Y-%m-%d %H:%M:%S")))
+        except ValueError:
+            continue
+        if at < since:
+            continue
+        jail, what, address = match.groups()
+        out.append({"at": at, "type": "ban", "level": "warning" if what == "Ban" else "info",
+                    "title": f"{'Blocked' if what == 'Ban' else 'Unblocked'} {address}"[:200], "message": f"fail2ban jail {jail}"[:300]})
+    return out[-500:]
+
+
+def activity(hours):
+    if hours not in LOG_HOURS:
+        raise RuntimeError("Invalid log filter.")
+    since = int(time.time()) - hours * 3600
+    entries = []
+    for p in sorted(LOGS.glob("*.json"), key=lambda p: p.name, reverse=True)[:1500] if LOGS.is_dir() else []:
+        if p.is_symlink() or not RUN_ID.fullmatch(p.stem):
+            continue
+        try:
+            record = json.loads(p.read_text())
+            at = int(datetime.datetime.fromisoformat(record["started"]).timestamp())
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if at < since:
+            break
+        failed = record.get("status") in ("failed", "interrupted")
+        entries.append({"at": at, "type": "change", "level": "error" if failed else "info", "title": str(record.get("action", ""))[:200],
+                        "message": " · ".join(filter(None, [f"by {record['user']}" if record.get("user") else "", record.get("error", "")]))[:300],
+                        "ref": record.get("id")})
+    if has_systemd():
+        for e in journal_json([f"--since=@{since}", "-t", "sshd", "-t", "sshd-session", "-t", "cockpit-session",
+                               "-g", "Failed password|Invalid user|authentication failure|Failed publickey"], 1500):
+            message = e["MESSAGE"]
+            if not SIGNIN_FAILED.search(message):
+                continue
+            where = FROM_ADDRESS.search(message)
+            source = e.get("SYSLOG_IDENTIFIER") or "sshd"
+            entries.append({"at": e["at"], "type": "signin", "level": "warning",
+                            "title": f"Failed sign-in{' from ' + where.group(1) if where else ''} ({'Cockpit' if source == 'cockpit-session' else 'SSH'})",
+                            "message": message[:300]})
+    entries.extend(fail2ban_entries(since))
+    entries.sort(key=lambda e: e["at"], reverse=True)
+    return {"entries": entries[:1000], "truncated": len(entries) > 1000, "timezone": server_timezone(), "hours": hours}
+
+
+def read_log(ident):
+    if not RUN_ID.fullmatch(ident or ""):
+        raise RuntimeError("Invalid log ID.")
+    p = LOGS / (ident + ".log")
+    if p.is_symlink() or not p.is_file():
+        raise RuntimeError("Log is unavailable.")
+    with p.open("rb") as f:
+        f.seek(0, os.SEEK_END)
+        f.seek(max(0, f.tell() - 128 * 1024))
+        return {"text": f.read().decode("utf-8", "replace")}
+
+
+def about():
+    return {"version": VERSION, "runner": RUNNER, "settings": str(ETC), "state": str(STATE), "logs": str(LOGS),
+            "timezone": server_timezone(), "systemd": has_systemd(), "environment": environment(),
+            "notify": Path("/usr/local/sbin/cockpit-notify").is_file()}
+
+
+def migrate():
+    """Run by the installer after each install or update. Nothing to move yet."""
+    ensure()
+    return {"migrated": []}
+
+
+def main(args):
+    if args == ["version"]:
+        return {"version": VERSION}
+    if os.geteuid() != 0:
+        raise RuntimeError("This needs administrative access.")
+    commands = {"checks": checks, "about": about, "migrate": migrate, "logs-info": logs_info, "logs-clear": logs_clear}
+    if len(args) == 1 and args[0] in commands:
+        return commands[args[0]]()
+    if len(args) == 2 and args[0] == "logs-keep":
+        return logs_keep(args[1])
+    if len(args) == 2 and args[0] == "logs" and args[1].isdigit():
+        return activity(int(args[1]))
+    if len(args) == 2 and args[0] == "log":
+        return read_log(args[1])
+    raise RuntimeError("Unknown command.")
+
+
+if __name__ == "__main__":
+    try:
+        lock = None
+        if sys.argv[1:2] and sys.argv[1] in ("logs-keep", "logs-clear", "migrate"):
+            ensure()
+            lock = open(STATE / "lock", "w")
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        print(json.dumps(main(sys.argv[1:])))
+    except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+        print(str(error).strip() or "Failed.", file=sys.stderr)
+        sys.exit(1)

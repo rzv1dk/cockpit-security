@@ -1,0 +1,32 @@
+/* Security – system layer: runs the root helper (/usr/local/sbin/cockpit-security-runner), one command per call.
+   Every answer is JSON; everything from the server only ever goes into text nodes. */
+"use strict";
+
+const SEC = (() => {
+    const PLUGIN_VERSION = "0.1.0";
+    const REPO = "rzv1dk/cockpit-security";
+    const RUNNER = "/usr/local/sbin/cockpit-security-runner";
+
+    function call(args) {
+        return new Promise((resolve, reject) => {
+            const proc = cockpit.spawn([RUNNER, ...args], { err: "message", environ: ["LC_ALL=C.UTF-8"], superuser: "require" });
+            proc.then(out => {
+                try { resolve(JSON.parse(out)) } catch (_) { reject(new Error("The helper gave an unexpected answer.")) }
+            }, e => {
+                const missing = e?.problem === "not-found" || e?.exit_status === 127;
+                const error = new Error(missing ? "The Security helper isn't installed. Reinstall Security from Updates > Plugins."
+                    : ((e && (e.message || e.problem)) || String(e)).trim());
+                error.missing = missing;
+                reject(error);
+            });
+        });
+    }
+
+    return {
+        PLUGIN_VERSION, REPO, RUNNER,
+        checks: () => call(["checks"]),
+        about: () => call(["about"]),
+        logs: hours => { if (![1, 6, 24, 168, 720].includes(hours)) throw new Error("Invalid log filter."); return call(["logs", String(hours)]) },
+        log: id => { if (!/^\d{8}T\d{6}Z-[0-9a-f]{8}$/.test(id || "")) throw new Error("Invalid log ID."); return call(["log", id]) },
+    };
+})();

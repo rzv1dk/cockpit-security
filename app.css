@@ -1,0 +1,28 @@
+/* cockpit-security: this plugin's own styles. The shared layout is in cockpit-layout.css (the kit), loaded first. */
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+
+/* Overview: the checks, grouped by area. */
+.check-table { table-layout: fixed; width: 100%; }
+.check-table col.c-check { width: 15rem; }
+.check-table col.c-result { width: 7rem; }
+.check-table tr.area-row th { background: var(--line-2); font-weight: 600; text-align: left; }
+.check-table tr.area-row th .ic { width: 16px; height: 16px; vertical-align: -3px; margin-right: 6px; }
+.check-table td { vertical-align: top; }
+.check-table .advice { margin-top: 4px; white-space: normal; }
+.check-table tr.check-fail td { background: color-mix(in srgb, var(--bad, #c9302c) 6%, transparent); }
+.check-filter { display: inline-flex; align-items: center; gap: 8px; }
+.tiles + .panel, .ck-tiles + .panel { margin-top: 16px; }
+
+/* Limited access: Security shows only this. */
+.locked-main { display: block; }
+
+/* Logs and Settings: the same as the other plugins. */
+.log-table col.c-logwhen { width: 9.5rem; } .log-table col.c-logtype { width: 9rem; }
+.log-table td.nowrap { white-space: nowrap; }
+.log-table tr.log-error td { background: color-mix(in srgb, var(--bad, #c9302c) 6%, transparent); }
+.linkbtn { background: none; border: 0; padding: 0; margin-top: 2px; color: var(--accent); cursor: pointer; font: inherit; font-size: 12px; }
+.linkbtn:hover { text-decoration: underline; }
+.log-toolbar { display: flex; flex-wrap: nowrap; align-items: center; gap: 8px; }
+.log-toolbar input[type=search] { width: 220px; }
+.about-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px 24px; margin-bottom: 8px; }
+.about-row .mono { word-break: break-all; }

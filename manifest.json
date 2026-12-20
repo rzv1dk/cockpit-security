@@ -1,0 +1,14 @@
+{
+    "version": 0,
+    "requires": { "cockpit": "300" },
+    "menu": {
+        "index": {
+            "label": "Security",
+            "order": 42,
+            "keywords": [
+                { "matches": ["security", "hardening", "lockdown", "lock down", "ssh", "fail2ban", "apparmor", "audit", "auditd",
+                              "sudo", "root", "password", "sysctl", "kernel", "unattended-upgrades", "cis", "benchmark"] }
+            ]
+        }
+    }
+}
