@@ -15,6 +15,7 @@ sys.argv = [str(HELPER)]
 loader.exec_module(m)
 
 by_id = lambda items: {c["id"]: c for c in items}
+ORIGINAL_READ = m.read
 
 # SSH: no server, a hardened server and an open one.
 assert by_id(m.ssh_checks(None))["ssh-server"]["status"] == "pass"
@@ -86,6 +87,132 @@ text = (f"{stamp(7200)},123 fail2ban.actions [811]: NOTICE  [sshd] Ban 203.0.113
 bans = m.fail2ban_entries(now - 3600, text)
 assert [(b["title"], b["level"]) for b in bans] == [("Blocked 198.51.100.7", "warning"), ("Unblocked 198.51.100.7", "info")], bans
 
+# ---------- Controls ----------
+import json
+import subprocess
+import tempfile
+
+with tempfile.TemporaryDirectory() as folder:
+    m.read = ORIGINAL_READ  # the kernel tests above replaced it
+    base = Path(folder)
+    m.SSHD_DROPIN = base / "sshd_config.d/00-cockpit-security.conf"
+    m.STATE = base / "state"
+    m.LOGS = base / "logs"
+    m.ETC = base / "etc"
+    m.SSH_PENDING = m.STATE / "ssh-pending.json"
+    m.SYSCTL_FILE = base / "sysctl.d/60-cockpit-security.conf"
+    m.AUTO_UPGRADES = base / "apt.conf.d/20auto-upgrades"
+    m.F2B_JAIL = base / "fail2ban/jail.d/cockpit-security.local"
+    calls = []
+    m.tool = lambda argv, text=None, timeout=30: (calls.append(list(argv)), subprocess.CompletedProcess(argv, 0, "", ""))[1]
+    m.has_systemd = lambda: True
+    m.sshd_reload = lambda: calls.append(["reload"])
+    base_ssh = {"passwordauthentication": "yes", "permitrootlogin": "yes", "permitemptypasswords": "no", "maxauthtries": "6",
+                "kbdinteractiveauthentication": "no"}
+    override = {}
+
+    def effective():
+        """sshd -T: our drop-in wins (first value read), unless a test overrides a value."""
+        values = dict(base_ssh)
+        for key, value in (line.split(" ", 1) for line in (m.read(m.SSHD_DROPIN) or "").splitlines() if line and not line.startswith("#")):
+            values[key.lower()] = value.lower()
+        return {**values, **override}
+    m.sshd_config = effective
+
+    # The drop-in names its controls, so they can be added and removed one at a time.
+    text = m.ssh_dropin_text(["ssh-keys-only", "ssh-defaults"])
+    assert m.ssh_dropin_controls(text) == ["ssh-defaults", "ssh-keys-only"] and "PasswordAuthentication no" in text and "MaxAuthTries 4" in text
+
+    # Tightening starts the two-minute countdown, and keeping stops it.
+    assert m.ssh_change(add=["ssh-defaults"]) is True
+    assert effective()["permitrootlogin"] == "prohibit-password" and m.ssh_pending()["changes"] == ["ssh-defaults"]
+    timer = next(c for c in calls if c[0] == "systemd-run")
+    assert "--on-active=120s" in timer and timer[-2:] == ["ssh-revert", "timeout"], timer
+    assert m.ssh_keep() == {"kept": True} and m.ssh_pending() is None and m.SSHD_DROPIN.exists()
+    assert m.ssh_change(add=["ssh-defaults"]) is False, "nothing to change"
+
+    # Undo now puts the drop-in back as it was before the countdown started; an early timer does nothing.
+    m.ssh_change(add=["ssh-keys-only"])
+    assert m.ssh_revert("timeout") == {"reverted": False}, "a timer that fires early leaves the change"
+    assert m.ssh_revert() == {"reverted": True} and m.ssh_dropin_controls() == ["ssh-defaults"] and effective()["passwordauthentication"] == "yes"
+    # Loosening (undo) needs no countdown; removing the last control deletes the file.
+    calls.clear()
+    m.ssh_change(remove=["ssh-defaults"])
+    assert not m.SSHD_DROPIN.exists() and not any(c[0] == "systemd-run" for c in calls) and m.ssh_pending() is None
+
+    # When another setting wins, the change is undone at once and reported.
+    override = {"passwordauthentication": "yes"}
+    try:
+        m.ssh_change(add=["ssh-keys-only"])
+    except RuntimeError as e:
+        assert "Another SSH setting takes priority" in str(e) and "PasswordAuthentication is yes" in str(e), e
+    else:
+        raise AssertionError("an overridden setting was accepted")
+    assert not m.SSHD_DROPIN.exists() and m.ssh_pending() is None
+    override = {}
+
+    # Without systemd there's no safety countdown, so SSH isn't tightened.
+    m.has_systemd = lambda: False
+    try:
+        m.ssh_change(add=["ssh-defaults"])
+    except RuntimeError as e:
+        assert "safety countdown" in str(e)
+    else:
+        raise AssertionError("tightened SSH without a countdown")
+    m.has_systemd = lambda: True
+
+    # Keys only is refused when no account has an SSH key.
+    homes = {"/root/.ssh/authorized_keys": "# a comment only\n", "/home/alice/.ssh/authorized_keys": "ssh-ed25519 AAAA test\n"}
+    pw = "root:x:0:0::/root:/bin/bash\nalice:x:1000:1000::/home/alice:/bin/bash\nsvc:x:998:998::/var/svc:/usr/sbin/nologin\n"
+    assert m.accounts_with_keys(pw, lambda p: homes.get(p, "")) == ["alice"]
+    assert m.accounts_with_keys(pw, lambda p: "") == []
+
+    # Kernel settings: the old values are kept and come back on undo.
+    current = {k: "0" for k, _ in m.KERNEL_SETTINGS}
+    m.sysctl_value = lambda key: current[key]
+    calls.clear()
+    m.kernel_apply()
+    assert "kernel.randomize_va_space = 2" in m.SYSCTL_FILE.read_text() and ["sysctl", "-p", str(m.SYSCTL_FILE)] in calls
+    assert json.loads((m.STATE / "kernel-previous.json").read_text())["kernel/randomize_va_space"] == "0"
+    calls.clear()
+    m.kernel_undo()
+    assert not m.SYSCTL_FILE.exists() and ["sysctl", "-w", "kernel.randomize_va_space=0"] in calls
+
+    # Automatic updates: the file there before (or none) comes back on undo.
+    installed = []
+    m.apt_install = lambda *p: installed.extend(p)
+    m.auto_updates_apply()
+    assert installed == ["unattended-upgrades"] and 'Unattended-Upgrade "1"' in m.AUTO_UPGRADES.read_text()
+    m.auto_updates_undo()
+    assert not m.AUTO_UPGRADES.exists(), "there was no file before"
+    m.AUTO_UPGRADES.write_text('APT::Periodic::Unattended-Upgrade "0";\n')
+    m.auto_updates_apply()
+    m.auto_updates_undo()
+    assert m.AUTO_UPGRADES.read_text() == 'APT::Periodic::Unattended-Upgrade "0";\n'
+
+    # Apply refuses unknown and unavailable controls before changing anything.
+    m.controls_state = lambda data=None: {"controls": [{"id": "kernel", "title": "Kernel protections", "available": False, "reason": "This is a container.", "changes": []},
+                                                       {"id": "auto-updates", "title": "Automatic security updates", "available": True, "reason": "", "changes": ["x"]}],
+                                          "pending": None}
+    for request, text in (({"ids": []}, "at least one"), ({"ids": ["nope"]}, "Unknown control"), ({"ids": ["kernel", "auto-updates"]}, "container"),
+                          ({"ids": "auto-updates"}, "at least one")):
+        try:
+            m.controls_apply(request)
+        except RuntimeError as e:
+            assert text in str(e), (request, e)
+        else:
+            raise AssertionError(f"accepted {request}")
+    assert m.controls_apply({"ids": ["auto-updates"]})["results"] == [{"id": "auto-updates", "ok": True}]
+    for request in ({"id": "lock-empty"}, {"id": "nope"}):
+        try:
+            m.controls_undo(request)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError(f"undid {request}")
+    records = [json.loads(p.read_text())["action"] for p in m.LOGS.glob("*.json")]
+    assert "Security: applied Automatic security updates" in records and "Security: SSH changes kept" in records, records
+
 # Commands: anything unknown is refused; the version answers without administrative access.
 assert m.main(["version"]) == {"version": m.VERSION}
 for args in (["checks", "x"], ["logs", "5"], ["log", "../etc/shadow"], ["nope"]):
@@ -95,4 +222,4 @@ for args in (["checks", "x"], ["logs", "5"], ["log", "../etc/shadow"], ["nope"])
         pass
     else:
         raise AssertionError(f"accepted {args}")
-print("Security helper: SSH, firewall, accounts, kernel (container and machine), listening ports, fail2ban log and commands tests passed.")
+print("Security helper: checks (SSH, firewall, accounts, kernel, listening ports, fail2ban log), controls (SSH keep and undo, key check, kernel, automatic updates, refusals) and commands tests passed.")

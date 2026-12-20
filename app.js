@@ -38,6 +38,8 @@ const ICONS = {
     warn: '<path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18h.01"/>',
     info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5h.01"/>',
     server: '<rect x="3" y="4" width="18" height="7" rx="1.5"/><rect x="3" y="13" width="18" height="7" rx="1.5"/><path d="M7 7.5h.01M7 16.5h.01"/>',
+    sliders: '<path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/>',
+    clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
 };
 function icon(name) {
     const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -61,6 +63,31 @@ function pageHead(title, desc, ...right) {
     return h("div", { class: "page-head" }, h("div", {}, h("h1", {}, title), desc ? h("p", {}, desc) : null),
         h("span", { class: "spacer" }), ...right);
 }
+/* A dialog with its own buttons: render(draw) gives the body; actions(close) gives the footer buttons. */
+function dialog({ title, render: body, actions, size = "" }) {
+    const content = h("div", { class: "modal-body" });
+    const foot = h("div", { class: "modal-foot" });
+    const err = h("div", { class: "err", role: "alert" });
+    const overlay = h("div", { class: "overlay" },
+        h("div", { class: `modal ${size}`, role: "dialog", "aria-label": title },
+            h("div", { class: "modal-head" }, title, h("span", { class: "spacer" }), iconBtn("close", "Close", () => close())),
+            content, foot));
+    const esc = e => { if (e.key === "Escape") close() };
+    let closed = false;
+    function close() { if (closed) return; closed = true; overlay.remove(); document.removeEventListener("keydown", esc) }
+    const ctl = { close, draw, setError: m => { err.textContent = m || "" } };
+    function draw() {
+        if (closed) return;
+        const scroll = content.scrollTop;
+        content.replaceChildren(...[body(draw)].flat(Infinity).filter(x => x !== null && x !== undefined && x !== false));
+        content.scrollTop = scroll;
+        foot.replaceChildren(err, ...actions(ctl));
+    }
+    document.addEventListener("keydown", esc);
+    document.body.append(overlay);
+    draw();
+    return ctl;
+}
 function modal(titleText, content) {
     const overlay = h("div", { class: "overlay" },
         h("div", { class: "modal", role: "dialog", "aria-label": titleText },
@@ -76,16 +103,16 @@ function modal(titleText, content) {
 
 /* ---------------- state and navigation ---------------- */
 
-const S = { page: "overview", admin: null, checks: null, logs: null, about: null, err: {}, busy: {}, area: "all" };
+const S = { page: "overview", admin: null, checks: null, controls: null, pending: null, logs: null, about: null, err: {}, busy: {}, area: "all" };
 const PAGES = {};
 const NAV = [
-    ["", [["overview", "Overview", "shield"]]],
+    ["", [["overview", "Overview", "shield"], ["controls", "Controls", "sliders"]]],
     ["System", [["logs", "Logs", "logs"], ["settings", "Settings", "gear"]]],
 ];
 
 /* Without administrative access Security shows nothing about the server: everything is dropped from memory. */
 function forgetData() {
-    Object.assign(S, { checks: null, logs: null, about: null });
+    Object.assign(S, { checks: null, controls: null, pending: null, logs: null, about: null });
     S.err = {};
 }
 
@@ -115,7 +142,7 @@ function render() {
                         onclick: e => { e.preventDefault(); cockpit.location.go([id]) },
                     }, icon(ic), h("span", {}, label))),
                 ])),
-                h("main", { class: "content" }, (PAGES[S.page] || PAGES.overview)())));
+                h("main", { class: "content" }, pendingBanner(), (PAGES[S.page] || PAGES.overview)())));
     if (fk) {
         const el = document.querySelector(`#app [data-fk="${fk}"]`);
         if (el) { el.focus(); if (pos !== undefined && pos !== null && el.setSelectionRange) el.setSelectionRange(pos, pos) }
@@ -135,6 +162,7 @@ function applyTheme() {
 function loadPage(again = false) {
     if (S.admin !== true) return;
     if (S.page === "overview" && (again || !S.checks)) void loadChecks();
+    if ((S.page === "overview" || S.page === "controls") && (again || !S.controls)) void loadControls();
     if (S.page === "logs") void loadLogs();
     if (S.page === "settings") void loadAbout();
 }

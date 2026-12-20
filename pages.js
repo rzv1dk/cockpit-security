@@ -45,13 +45,27 @@ function checksTable(list) {
                 h("td", {}, h("div", { class: "name" }, c.title)),
                 h("td", {}, badge(...STATUS[c.status] || [c.status, ""])),
                 h("td", {}, h("div", {}, c.detail),
-                    c.advice ? h("div", { class: "sub advice" }, h("b", {}, "How to fix: "), c.advice) : null))))));
+                    c.advice ? h("div", { class: "sub advice" }, h("b", {}, "How to fix: "), c.advice) : null,
+                    RANK[c.status] >= 2 ? fixButton(c) : null))))));
+}
+
+/* The button under a check that needs fixing: Security's own control, or the page that manages it. */
+function fixButton(c) {
+    if (c.control === "network:firewall") return h("div", { class: "fix" }, button("Open Network > Firewall", () => cockpit.jump("/cockpit-network/firewall")));
+    if (c.control === "system:restart") return h("div", { class: "fix" }, button("Open Cockpit's Overview to restart", () => cockpit.jump("/system")));
+    const control = S.controls?.controls.find(x => x.id === c.control);
+    if (!control) return null;
+    if (!control.available) return h("div", { class: "sub fix" }, control.reason);
+    return h("div", { class: "fix" }, button(`Fix: ${control.title}…`, () => openLockdown([control.id]), { ic: "lock" }));
 }
 
 PAGES.overview = () => {
     const data = S.checks;
-    const head = pageHead("Overview", "How well this server is locked down. Checking only reads settings; it changes nothing.",
-        button(S.busy.checks ? "Checking…" : "Check again", () => void loadChecks(), { ic: "refresh", disabled: S.busy.checks }));
+    const offerable = (S.controls?.controls || []).filter(c => c.available && c.state === "off");
+    const head = pageHead("Overview", "How well this server is locked down. Checking only reads settings; Lock down shows exactly what it will change first.",
+        button(S.busy.checks ? "Checking…" : "Check again", () => void loadChecks(), { ic: "refresh", disabled: S.busy.checks }),
+        button("Lock down…", () => openLockdown(), { kind: "primary", ic: "lock", disabled: !offerable.length,
+            title: offerable.length ? null : "Every control that applies here is on" }));
     if (!data) return [head, S.err.checks ? banner("bad", "warn", S.err.checks) : loading()];
     const env = data.environment || {}, sum = data.summary || {};
     const scored = (sum.pass || 0) + (sum.warn || 0) + (sum.fail || 0);
@@ -93,6 +107,136 @@ PAGES.overview = () => {
         typeof PluginUpdate === "undefined" ? null : panel("Security version", PluginUpdate.panel(updateInfo())),
     ];
 };
+
+/* ---------------- Controls: what Security can change ---------------- */
+
+const CONTROL_STATE = { on: ["On", "ok"], off: ["Off", "warn"], "n/a": ["Not here", ""] };
+
+async function loadControls() {
+    if (S.busy.controls) return;
+    S.busy.controls = true;
+    try { S.controls = await SEC.controls(); setPending(S.controls.pending); delete S.err.controls }
+    catch (e) { S.err.controls = e.message }
+    finally { delete S.busy.controls; render() }
+}
+async function reloadAll() { await Promise.all([loadChecks(), loadControls()]) }
+
+function changesList(control) {
+    return h("ul", { class: "changes" }, control.changes.map(line => h("li", {}, line)));
+}
+
+/* Lock down: choose controls, see what each changes, apply them together. preselect: control ids (else the recommended ones). */
+function openLockdown(preselect) {
+    const all = (S.controls?.controls || []).filter(c => c.available && (preselect ? preselect.includes(c.id) : c.state === "off"));
+    if (!all.length) return toast("Every control that applies here is already on.");
+    const chosen = new Set(preselect || all.filter(c => c.recommended).map(c => c.id));
+    let busy = false;
+    const pick = ids => { chosen.clear(); ids.forEach(id => chosen.add(id)); ctl.draw() };
+    const ctl = dialog({
+        title: preselect?.length === 1 ? all.find(c => c.id === preselect[0])?.title || "Lock down" : "Lock down this server", size: "wide",
+        render: () => [
+            h("p", {}, "Choose what to change. Each control shows exactly what it does. Everything except locking accounts can be undone on the Controls page."),
+            preselect?.length === 1 ? null : h("div", { class: "toolbar presets" },
+                h("span", { class: "sub" }, "Choose"),
+                button("Recommended", () => pick(all.filter(c => c.recommended).map(c => c.id))),
+                button("Strict", () => pick(all.map(c => c.id)), { title: "Everything that applies here, including SSH keys only" }),
+                button("None", () => pick([]))),
+            h("div", { class: "lock-list" }, all.map(c => h("label", { class: `lock-item ${chosen.has(c.id) ? "on" : ""}` },
+                h("input", { type: "checkbox", checked: chosen.has(c.id), disabled: busy,
+                    onchange: e => { if (e.target.checked) chosen.add(c.id); else chosen.delete(c.id); ctl.draw() } }),
+                h("div", {},
+                    h("div", { class: "name" }, c.title, " ", badge(c.area, ""), c.recommended ? null : [" ", badge("Strict", "info")]),
+                    h("div", { class: "sub" }, c.description),
+                    changesList(c),
+                    c.warning ? h("div", { class: "lock-warn" }, icon("warn"), c.warning) : null)))),
+        ],
+        actions: close => [
+            button("Cancel", () => close.close(), { disabled: busy }),
+            button(busy ? "Applying…" : `Apply ${chosen.size} control${chosen.size === 1 ? "" : "s"}`, async () => {
+                busy = true; ctl.setError(""); ctl.draw();
+                try {
+                    const result = await SEC.apply([...chosen]);
+                    const failed = result.results.filter(r => !r.ok);
+                    setPending(result.pending);
+                    if (failed.length) {
+                        ctl.setError(failed.map(r => `${all.find(c => c.id === r.id)?.title || r.id}: ${r.error}`).join(" "));
+                        failed.length < result.results.length && toast(`Applied ${result.results.length - failed.length} of ${result.results.length}.`);
+                    } else {
+                        toast(result.pending ? "Applied. Check a new SSH sign-in, then keep the SSH changes." : `Applied ${result.results.length} control${result.results.length === 1 ? "" : "s"}.`);
+                        ctl.close();
+                    }
+                } catch (e) { ctl.setError(e.message) }
+                busy = false; ctl.draw();
+                void reloadAll();
+            }, { kind: "primary", ic: "lock", disabled: busy || !chosen.size }),
+        ],
+    });
+}
+
+async function undoControl(c) {
+    const yes = await Kit.confirm({ title: `Undo ${c.title}`, confirmLabel: "Undo", danger: true,
+        message: `Put this back as it was before Security changed it? ${c.id === "fail2ban" ? "fail2ban is stopped and its jail file removed (the package stays installed)." : c.id === "auto-updates" ? "The automatic updates settings file goes back to what it was (the package stays installed)." : c.id === "auditd" ? "auditd is stopped (the package stays installed)." : ""}` });
+    if (!yes) return;
+    S.busy[`undo-${c.id}`] = true; render();
+    try { const r = await SEC.undo(c.id); setPending(r.pending); toast(`Undid ${c.title}.`) }
+    catch (e) { toast(e.message, true) }
+    delete S.busy[`undo-${c.id}`];
+    void reloadAll();
+}
+
+PAGES.controls = () => {
+    const data = S.controls;
+    const head = pageHead("Controls", "The changes Security can make. Each one fixes one or more checks on the Overview.",
+        button("Lock down…", () => openLockdown(), { kind: "primary", ic: "lock",
+            disabled: !(data?.controls || []).some(c => c.available && c.state === "off") }));
+    if (!data) return [head, S.err.controls ? banner("bad", "warn", S.err.controls) : loading()];
+    return [head,
+        data.environment?.container ? banner("info", "info", h("b", {}, "This server is a container. "), "Kernel protections and auditing belong to the machine it runs on, so they can't be applied here.") : null,
+        panel("Controls", h("table", { class: "grid control-table" },
+            h("colgroup", {}, h("col", { class: "c-control" }), h("col"), h("col", { class: "c-state" }), h("col", { class: "c-act" })),
+            h("thead", {}, h("tr", {}, h("th", {}, "Control"), h("th", {}, "What it changes"), h("th", {}, "Status"), h("th", {}, ""))),
+            h("tbody", {}, data.controls.map(c => h("tr", {},
+                h("td", {}, h("div", { class: "name" }, c.title), h("div", { class: "sub" }, c.area), c.recommended ? null : badge("Strict", "info")),
+                h("td", {}, h("div", {}, c.description), changesList(c),
+                    !c.available && c.reason ? h("div", { class: "sub" }, c.reason) : null),
+                h("td", {}, badge(...CONTROL_STATE[c.state]), c.managed ? h("div", { class: "sub" }, "Set by Security") : null),
+                h("td", { class: "act" },
+                    c.available && c.state !== "on" ? button("Apply…", () => openLockdown([c.id]), { kind: "primary" }) : null,
+                    c.canUndo ? button(S.busy[`undo-${c.id}`] ? "Undoing…" : "Undo", () => void undoControl(c), { disabled: S.busy[`undo-${c.id}`] }) : null)))))),
+        h("p", { class: "help" }, "The firewall is changed in Network > Firewall, and restarts in Cockpit's Overview. Extra root accounts, sudo rules and AppArmor are left for you to change by hand."),
+    ];
+};
+
+/* ---------------- SSH changes waiting to be kept ---------------- */
+
+let pendingTimer = null;
+function setPending(pending) {
+    S.pending = pending && pending.seconds > 0 ? { ...pending, deadline: Date.now() + pending.seconds * 1000 } : null;
+    clearInterval(pendingTimer);
+    if (S.pending) pendingTimer = setInterval(() => {
+        const left = Math.max(0, Math.round((S.pending.deadline - Date.now()) / 1000));
+        const el = document.getElementById("ssh-countdown");
+        if (el) el.textContent = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
+        if (!left) { clearInterval(pendingTimer); S.pending = null; setTimeout(() => void reloadAll(), 6000); render() }
+    }, 1000);
+}
+function pendingBanner() {
+    if (!S.pending) return null;
+    const left = Math.max(0, Math.round((S.pending.deadline - Date.now()) / 1000));
+    const act = (key, call, done) => async () => {
+        S.busy[key] = true; render();
+        try { await call(); toast(done); setPending(null) } catch (e) { toast(e.message, true) }
+        delete S.busy[key];
+        void reloadAll();
+    };
+    return h("div", { class: "banner warn pending" }, icon("clock"), h("div", { class: "txt" },
+        h("b", {}, "Keep the SSH changes? "),
+        "Open a new SSH session now and check you can still sign in. Unless you keep them, they're undone in ",
+        h("b", { id: "ssh-countdown" }, `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`), ".",
+        h("div", { class: "row mt" },
+            button(S.busy.keep ? "Keeping…" : "Keep changes", act("keep", SEC.sshKeep, "SSH changes kept."), { kind: "primary", disabled: S.busy.keep || S.busy.revert }),
+            button(S.busy.revert ? "Undoing…" : "Undo now", act("revert", SEC.sshRevert, "SSH changes undone."), { disabled: S.busy.keep || S.busy.revert }))));
+}
 
 /* ---------------- Logs: Security's changes, failed sign-ins and blocked addresses ---------------- */
 
@@ -159,9 +303,9 @@ PAGES.settings = () => {
     const row = (label, value) => h("div", { class: "about-row" }, h("div", { class: "sub" }, label), h("div", { class: "mono" }, value || "—"));
     const open = (label, path) => button(label, () => cockpit.jump(path));
     return [
-        pageHead("Settings", "Where Security keeps its records, and the plugins that make the changes its checks suggest."),
+        pageHead("Settings", "Where Security keeps its records, and the plugins that make the other changes its checks suggest."),
         panel("Works with",
-            h("p", {}, "Security checks settings that other plugins manage, so there's one place to change each of them: the firewall in Network, and automatic updates in Updates."),
+            h("p", {}, "Security applies its own controls (Controls page). The firewall stays in Network, so there's one place to change it, and installing updates stays in Updates."),
             h("div", { class: "toolbar" }, open("Open Network > Firewall", "/cockpit-network/firewall"), open("Open Updates", "/cockpit-updates"))),
         panel("About",
             a?.error ? banner("bad", "warn", a.error) : null,
@@ -172,6 +316,6 @@ PAGES.settings = () => {
             a?.version && a.version !== SEC.PLUGIN_VERSION ? banner("warn", "warn", "This page and its helper are different versions. Update Security in Updates > Plugins.") : null,
             h("p", { class: "help" }, "Security is installed, updated and removed in ",
                 h("a", { href: "#", onclick: e => { e.preventDefault(); cockpit.jump("/cockpit-updates/plugins") } }, "Updates > Plugins"),
-                ". Removing it changes nothing on the server.")),
+                ". Removing it leaves the controls you applied in place; undo them on the Controls page first if you want them gone.")),
     ];
 };

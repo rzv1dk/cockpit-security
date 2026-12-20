@@ -1,7 +1,8 @@
 #!/usr/bin/python3
 """Security for Cockpit: the root helper. It checks how well this server is locked down (SSH, firewall, automatic
-updates, sign-in protection, accounts, kernel protections and listening services) and reads the plugin's logs.
-Checking changes nothing. In an LXC container the kernel, AppArmor and audit checks are marked as managed by the
+updates, sign-in protection, accounts, kernel protections and listening services), applies the controls that fix them
+(each recorded with who applied it, and undoable where that's safe), and reads the plugin's logs. Checking changes
+nothing; SSH changes have to be kept within two minutes or they are undone. In an LXC container the kernel, AppArmor and audit checks are marked as managed by the
 host, because the container can't change them. Run by Cockpit as root, one command per call."""
 import datetime
 import fcntl
@@ -17,7 +18,7 @@ import time
 import uuid
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 RUNNER = "/usr/local/sbin/cockpit-security-runner"
 ETC = Path("/etc/cockpit-security")
 STATE = Path("/var/lib/cockpit-security")
@@ -297,7 +298,7 @@ def update_checks():
     out.append(check("auto-updates", area, "Automatic security updates", "pass" if enabled else "warn",
                      "Security updates install automatically." if enabled
                      else "unattended-upgrades isn't installed." if not installed else "unattended-upgrades is installed but turned off.",
-                     "Turn on automatic security updates in Updates > Settings, or run dpkg-reconfigure unattended-upgrades."))
+                     "Apply Automatic security updates in Security > Controls."))
     if Path("/var/run/reboot-required").exists():
         packages = sorted(set((read("/var/run/reboot-required.pkgs") or "").split()))
         out.append(check("reboot", area, "Restart needed", "warn",
@@ -317,7 +318,7 @@ def signin_checks(ssh_installed):
         return [check("fail2ban", area, "Repeated failed sign-ins", "info", "fail2ban isn't installed. With no SSH server installed, there's less for it to protect.")]
     return [check("fail2ban", area, "Repeated failed sign-ins", "warn",
                   "fail2ban is installed but not running." if installed else "Nothing blocks addresses that keep failing to sign in.",
-                  "Install fail2ban (apt install fail2ban) and start it; its default jail protects SSH.")]
+                  "Apply Block repeated failed sign-ins in Security > Controls.")]
 
 
 def account_checks(passwd_text, shadow_text, sudoers):
@@ -430,11 +431,399 @@ def checks():
     listening = listening_services()
     items = [*ssh_checks(ssh), *firewall_checks(ufw_status()), *update_checks(), *signin_checks(ssh is not None),
              *account_checks(passwd, shadow, sudoers_files()), *kernel_checks(env["container"]), *service_checks(listening)]
+    for item in items:
+        item["control"] = CONTROL_FOR.get(item["id"], "")
     scored = [c for c in items if c["status"] in ("pass", "warn", "fail")]
     summary = {status: sum(1 for c in items if c["status"] == status) for status in ("pass", "warn", "fail", "info", "host")}
     summary["score"] = round(100 * summary["pass"] / len(scored)) if scored else 100
     return {"at": int(time.time()), "environment": env, "summary": summary, "checks": items, "listening": listening,
             "timezone": server_timezone()}
+
+
+# ---------- Controls: the changes Security can make, each one undoable where that's safe ----------
+SSHD_DROPIN = Path("/etc/ssh/sshd_config.d/00-cockpit-security.conf")  # 00: sshd uses the first value it reads
+AUTO_UPGRADES = Path("/etc/apt/apt.conf.d/20auto-upgrades")
+F2B_JAIL = Path("/etc/fail2ban/jail.d/cockpit-security.local")
+SYSCTL_FILE = Path("/etc/sysctl.d/60-cockpit-security.conf")
+SSH_PENDING = STATE / "ssh-pending.json"
+SSH_REVERT_UNIT = "cockpit-security-ssh-revert"
+SSH_KEEP_SECONDS = 120
+MANAGED = "# Managed by Cockpit Security. Changes here are overwritten; use Security > Controls."
+SSH_SETTINGS = {
+    "ssh-defaults": [("PermitRootLogin", "prohibit-password"), ("PermitEmptyPasswords", "no"), ("MaxAuthTries", "4")],
+    "ssh-keys-only": [("PasswordAuthentication", "no"), ("KbdInteractiveAuthentication", "no")],
+}
+SSH_ALIASES = {"without-password": "prohibit-password"}  # sshd -T reports the old name
+KERNEL_SETTINGS = [(k, v) for k, v, _ in KERNEL_MEMORY + KERNEL_NETWORK]
+# Which control fixes which check. "network:firewall" and "system:restart" are other pages' jobs.
+CONTROL_FOR = {"ssh-root": "ssh-defaults", "ssh-empty": "ssh-defaults", "ssh-tries": "ssh-defaults",
+               "ssh-passwords": "ssh-keys-only", "ssh-keyboard": "ssh-keys-only", "auto-updates": "auto-updates",
+               "fail2ban": "fail2ban", "kernel-memory": "kernel", "kernel-network": "kernel", "auditd": "auditd",
+               "empty-passwords": "lock-empty", "firewall": "network:firewall", "firewall-incoming": "network:firewall",
+               "reboot": "system:restart"}
+
+
+def read_json(path, default):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def write_text(path, text, mode=0o644):
+    """Write a file atomically, keeping its folder."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".cockpit-security-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.chmod(name, mode)
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def apt_install(*packages):
+    """Install packages from Ubuntu's repositories, refreshing the package lists once if the first try fails."""
+    if all(package_installed(p) for p in packages):
+        return ""
+    env = {**ENV, "DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_MODE": "l"}
+    argv = ["apt-get", "-y", "-o", "Dpkg::Options::=--force-confold", "install", "--no-install-recommends", *packages]
+    done = subprocess.run(argv, capture_output=True, text=True, timeout=900, env=env)
+    if done.returncode:
+        subprocess.run(["apt-get", "update"], capture_output=True, text=True, timeout=600, env=env)
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=900, env=env)
+    if done.returncode:
+        raise RuntimeError(f"Couldn't install {', '.join(packages)}: " + (done.stderr or done.stdout).strip()[-400:])
+    return done.stdout[-2000:]
+
+
+def ssh_dropin_controls(text=None):
+    """The SSH controls our drop-in file holds now."""
+    text = read(SSHD_DROPIN) if text is None else text
+    match = re.search(r"^# Controls: (.*)$", text or "", re.M)
+    return [c for c in (match.group(1).split(", ") if match else []) if c in SSH_SETTINGS]
+
+
+def ssh_dropin_text(controls):
+    controls = [c for c in SSH_SETTINGS if c in controls]
+    lines = [MANAGED, f"# Controls: {', '.join(controls)}"]
+    for c in controls:
+        lines += [f"{key} {value}" for key, value in SSH_SETTINGS[c]]
+    return "\n".join(lines) + "\n"
+
+
+def accounts_with_keys(passwd_text=None, read_file=None):
+    """Accounts that can sign in with an SSH key (a non-empty authorized_keys), so turning off passwords can't lock everyone out."""
+    read_file = read_file or (lambda path: read(path, ""))
+    found = []
+    for f in (line.split(":") for line in (passwd_text if passwd_text is not None else read("/etc/passwd", "")).splitlines()):
+        if len(f) < 7 or f[6].endswith(("nologin", "false")) or (f[2] != "0" and not f[2].isdigit()):
+            continue
+        if f[0] != "root" and int(f[2]) < 1000:
+            continue
+        for name in ("authorized_keys", "authorized_keys2"):
+            if any(line.strip() and not line.lstrip().startswith("#") for line in read_file(f"{f[5]}/.ssh/{name}").splitlines()):
+                found.append(f[0])
+                break
+    return found
+
+
+def empty_password_accounts():
+    shadow = read("/etc/shadow")
+    return [f[0] for f in (line.split(":") for line in (shadow or "").splitlines()) if len(f) > 1 and f[1] == ""]
+
+
+def sshd_reload():
+    """Check the new settings, then tell sshd. With socket activation each new connection reads them anyway."""
+    sshd = shutil.which("sshd", path=ENV["PATH"])
+    test = tool([sshd, "-t"], timeout=15)
+    if test.returncode:
+        raise RuntimeError("The SSH server refused the settings: " + (test.stderr or test.stdout).strip()[-300:])
+    for unit in ("ssh.service", "sshd.service"):
+        if tool(["systemctl", "is-active", unit], timeout=10).stdout.strip() == "active":
+            tool(["systemctl", "reload", unit], timeout=30)
+            break
+
+
+def write_ssh_dropin(controls):
+    if controls:
+        write_text(SSHD_DROPIN, ssh_dropin_text(controls))
+    elif SSHD_DROPIN.exists():
+        SSHD_DROPIN.unlink()
+
+
+def ssh_pending():
+    info = read_json(SSH_PENDING, None)
+    if not isinstance(info, dict):
+        return None
+    return {"expires": info.get("expires", 0), "seconds": max(0, int(info.get("expires", 0) - time.time())), "changes": info.get("changes", [])}
+
+
+def ssh_change(add=(), remove=()):
+    """Change which SSH controls are on. Tightening starts a countdown: unless kept, the old settings come back."""
+    if sshd_config() is None:
+        raise RuntimeError("No SSH server is installed, so there's nothing to change.")
+    before_text = read(SSHD_DROPIN)
+    current = ssh_dropin_controls(before_text)
+    wanted = [c for c in SSH_SETTINGS if (c in current or c in add) and c not in remove]
+    if wanted == current:
+        return False
+    tightening = any(c not in current for c in wanted)
+    if tightening:
+        if not has_systemd():
+            raise RuntimeError("SSH changes need systemd for the safety countdown that undoes them, so nothing was changed.")
+        info = read_json(SSH_PENDING, None)
+        if not isinstance(info, dict):
+            info = {"previous": before_text, "changes": []}
+        info["changes"] = info.get("changes", []) + [c for c in wanted if c not in current]
+        info["expires"] = int(time.time()) + SSH_KEEP_SECONDS
+        ensure()
+        write_json(SSH_PENDING, info)
+        tool(["systemctl", "stop", f"{SSH_REVERT_UNIT}.timer", f"{SSH_REVERT_UNIT}.service"])
+        tool(["systemctl", "reset-failed", f"{SSH_REVERT_UNIT}.timer", f"{SSH_REVERT_UNIT}.service"])
+        timer = tool(["systemd-run", f"--unit={SSH_REVERT_UNIT}", f"--on-active={SSH_KEEP_SECONDS}s", "--timer-property=AccuracySec=1s",
+                      "--description=Cockpit Security: undo SSH changes that weren't kept", RUNNER, "ssh-revert", "timeout"])
+        if timer.returncode:
+            SSH_PENDING.unlink(missing_ok=True)
+            raise RuntimeError("Couldn't start the safety countdown, so nothing was changed: " + (timer.stderr or timer.stdout).strip())
+    write_ssh_dropin(wanted)
+    try:
+        sshd_reload()
+        effective = sshd_config() or {}
+        wrong = [f"{k} is {effective.get(k.lower(), '?')}" for c in wanted for k, v in SSH_SETTINGS[c]
+                 if SSH_ALIASES.get(effective.get(k.lower()), effective.get(k.lower())) != SSH_ALIASES.get(v.lower(), v.lower())]
+        if wrong:
+            raise RuntimeError("Another SSH setting takes priority (" + "; ".join(wrong) + "), so the change was undone. Look for a Match block in /etc/ssh/sshd_config.")
+    except RuntimeError:
+        if before_text is None:
+            SSHD_DROPIN.unlink(missing_ok=True)
+        else:
+            write_text(SSHD_DROPIN, before_text)
+        if tightening:
+            tool(["systemctl", "stop", f"{SSH_REVERT_UNIT}.timer"])
+            SSH_PENDING.unlink(missing_ok=True)
+        sshd_reload()
+        raise
+    return True
+
+
+def ssh_keep():
+    pending = ssh_pending()
+    if not pending:
+        return {"kept": False}
+    tool(["systemctl", "stop", f"{SSH_REVERT_UNIT}.timer"])
+    tool(["systemctl", "reset-failed", f"{SSH_REVERT_UNIT}.timer", f"{SSH_REVERT_UNIT}.service"])
+    SSH_PENDING.unlink(missing_ok=True)
+    log_change("SSH changes kept", "Kept: " + ", ".join(CONTROL_TITLES.get(c, c) for c in pending["changes"]))
+    return {"kept": True}
+
+
+def ssh_revert(why="asked"):
+    info = read_json(SSH_PENDING, None)
+    if not isinstance(info, dict):
+        return {"reverted": False}
+    if why == "timeout" and time.time() < info.get("expires", 0) - 5:
+        return {"reverted": False}  # a later change restarted the countdown
+    previous = info.get("previous")
+    if previous is None:
+        SSHD_DROPIN.unlink(missing_ok=True)
+    else:
+        write_text(SSHD_DROPIN, previous)
+    SSH_PENDING.unlink(missing_ok=True)
+    if why != "timeout":
+        tool(["systemctl", "stop", f"{SSH_REVERT_UNIT}.timer"])
+    sshd_reload()
+    log_change("SSH changes undone" + (f" (not kept within {SSH_KEEP_SECONDS // 60} minutes)" if why == "timeout" else ""),
+               "Undone: " + ", ".join(CONTROL_TITLES.get(c, c) for c in info.get("changes", [])))
+    return {"reverted": True}
+
+
+def kernel_apply():
+    previous = {k: sysctl_value(k) for k, _ in KERNEL_SETTINGS}
+    if not SYSCTL_FILE.exists():
+        ensure()
+        write_json(STATE / "kernel-previous.json", previous)
+    write_text(SYSCTL_FILE, MANAGED + "\n" + "".join(f"{k.replace('/', '.')} = {v}\n" for k, v in KERNEL_SETTINGS))
+    done = tool(["sysctl", "-p", str(SYSCTL_FILE)], timeout=30)
+    if done.returncode:
+        raise RuntimeError("Some kernel settings couldn't be set: " + (done.stderr or done.stdout).strip()[-300:])
+
+
+def kernel_undo():
+    previous = read_json(STATE / "kernel-previous.json", {})
+    SYSCTL_FILE.unlink(missing_ok=True)
+    for key, value in (previous or {}).items():
+        if re.fullmatch(r"[a-z0-9_/]+", key) and re.fullmatch(r"-?\d+", str(value)):
+            tool(["sysctl", "-w", f"{key.replace('/', '.')}={value}"], timeout=15)
+    (STATE / "kernel-previous.json").unlink(missing_ok=True)
+
+
+def auto_updates_apply():
+    backup = STATE / "20auto-upgrades.previous"
+    if not backup.exists():  # saved before installing, which can write its own file
+        ensure()
+        write_json(backup, {"text": read(AUTO_UPGRADES)})
+    apt_install("unattended-upgrades")
+    write_text(AUTO_UPGRADES, MANAGED + '\nAPT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n')
+
+
+def auto_updates_undo():
+    backup = STATE / "20auto-upgrades.previous"
+    previous = read_json(backup, {}).get("text")
+    if previous is None:
+        AUTO_UPGRADES.unlink(missing_ok=True)
+    else:
+        write_text(AUTO_UPGRADES, previous)
+    backup.unlink(missing_ok=True)
+
+
+def fail2ban_apply():
+    apt_install("fail2ban")
+    # The journal works in containers without a syslog daemon; the sshd jail is the one that matters here.
+    write_text(F2B_JAIL, MANAGED + "\n[DEFAULT]\nbackend = systemd\n\n[sshd]\nenabled = true\n")
+    tool(["systemctl", "enable", "fail2ban.service"], timeout=30)
+    done = tool(["systemctl", "restart", "fail2ban.service"], timeout=60)
+    if done.returncode or not service_active("fail2ban"):
+        raise RuntimeError("fail2ban didn't start: " + (done.stderr or done.stdout).strip()[-300:] + " See Logs or journalctl -u fail2ban.")
+
+
+def fail2ban_undo():
+    F2B_JAIL.unlink(missing_ok=True)
+    tool(["systemctl", "disable", "--now", "fail2ban.service"], timeout=60)
+
+
+def auditd_apply():
+    apt_install("auditd")
+    ensure()
+    (STATE / "auditd-enabled").write_text("1\n")
+    done = tool(["systemctl", "enable", "--now", "auditd.service"], timeout=60)
+    if done.returncode:
+        raise RuntimeError("auditd didn't start: " + (done.stderr or done.stdout).strip()[-300:])
+
+
+def auditd_undo():
+    tool(["systemctl", "disable", "--now", "auditd.service"], timeout=60)
+    (STATE / "auditd-enabled").unlink(missing_ok=True)
+
+
+def lock_empty():
+    names = empty_password_accounts()
+    for name in names:
+        done = tool(["passwd", "-l", name], timeout=15)
+        if done.returncode:
+            raise RuntimeError(f"Couldn't lock {name}: " + (done.stderr or done.stdout).strip())
+    return names
+
+
+CONTROL_TITLES = {"ssh-defaults": "SSH: safe defaults", "ssh-keys-only": "SSH: keys only", "auto-updates": "Automatic security updates",
+                  "fail2ban": "Block repeated failed sign-ins", "kernel": "Kernel protections", "auditd": "System auditing",
+                  "lock-empty": "Lock accounts with no password"}
+
+
+def controls_state(data=None):
+    """Every control: whether it's on (its checks pass), whether Security made it (so it can be undone), and whether it applies here."""
+    data = data or checks()
+    by_id = {c["id"]: c for c in data["checks"]}
+    container = data["environment"]["container"]
+    ssh = sshd_config()
+    ours = ssh_dropin_controls()
+    keys = accounts_with_keys() if ssh is not None else []
+    empty = empty_password_accounts()
+
+    def state(*ids):
+        found = [by_id[i]["status"] for i in ids if i in by_id]
+        if not found or all(s in ("host", "info") for s in found):
+            return "n/a"
+        return "on" if all(s == "pass" for s in found) else "off"
+
+    def control(ident, area, description, changes, ids, managed, reason="", warning="", undo=True, recommended=True):
+        return {"id": ident, "title": CONTROL_TITLES[ident], "area": area, "description": description, "changes": changes,
+                "checks": list(ids), "state": state(*ids), "managed": managed, "available": not reason, "reason": reason,
+                "warning": warning, "canUndo": undo and managed, "recommended": recommended}
+
+    no_ssh = "No SSH server is installed." if ssh is None else ""
+    out = [
+        control("ssh-defaults", "SSH", "Root signs in over SSH with a key only, accounts with no password can't sign in, and each connection gets 4 attempts.",
+                [f"Writes {SSHD_DROPIN}: PermitRootLogin prohibit-password, PermitEmptyPasswords no, MaxAuthTries 4", "Reloads the SSH server"],
+                ("ssh-root", "ssh-empty", "ssh-tries"), "ssh-defaults" in ours, no_ssh,
+                f"If you sign in as root with a password over SSH, add a key first. You have {SSH_KEEP_SECONDS // 60} minutes to check a new SSH sign-in and keep the change, or it's undone."),
+        control("ssh-keys-only", "SSH", "SSH accepts keys only, never passwords. Cockpit's own sign-in isn't affected.",
+                [f"Writes {SSHD_DROPIN}: PasswordAuthentication no, KbdInteractiveAuthentication no", "Reloads the SSH server"],
+                ("ssh-passwords",), "ssh-keys-only" in ours,
+                no_ssh or ("" if keys else "No account has an SSH key (~/.ssh/authorized_keys), so this would lock everyone out of SSH. Add a key first."),
+                f"Accounts with a key: {', '.join(keys) or 'none'}. Anyone else loses SSH access. You have {SSH_KEEP_SECONDS // 60} minutes to check a new SSH sign-in and keep the change.",
+                recommended=False),
+        control("auto-updates", "Updates", "Security updates download and install by themselves every day.",
+                ["Installs unattended-upgrades if needed", f"Writes {AUTO_UPGRADES}"], ("auto-updates",), (STATE / "20auto-upgrades.previous").exists()),
+        control("fail2ban", "Sign-in protection", "Addresses that keep failing to sign in over SSH are blocked for a while.",
+                ["Installs fail2ban if needed", f"Writes {F2B_JAIL} (the sshd jail, reading the journal)", "Starts fail2ban"],
+                ("fail2ban",), F2B_JAIL.exists(), "" if ssh is not None or package_installed("fail2ban") else "No SSH server is installed, so there's nothing for it to protect."),
+        control("kernel", "Kernel", "Turns on the kernel's memory and network protections.",
+                [f"Writes {SYSCTL_FILE}: " + ", ".join(f"{k.replace('/', '.')} = {v}" for k, v in KERNEL_SETTINGS), "Applies them now"],
+                ("kernel-memory", "kernel-network"), SYSCTL_FILE.exists(),
+                "This is a container: set these on the machine it runs on." if container else ""),
+        control("auditd", "Kernel", "Records security events (sign-ins, changes to accounts and sudo use) in /var/log/audit.",
+                ["Installs auditd if needed", "Starts auditd"], ("auditd",), (STATE / "auditd-enabled").exists(),
+                "This is a container: auditing runs on the machine it runs on." if container else "", recommended=False),
+        control("lock-empty", "Accounts", "Locks accounts that have no password, so nobody can sign in to them without one.",
+                [f"Runs passwd -l for: {', '.join(empty)}" if empty else "Nothing to lock"], ("empty-passwords",), False,
+                "" if empty else "Every account has a password or is locked.", "To use one of these accounts again, set a password for it (passwd NAME).", undo=False),
+    ]
+    return {"controls": out, "pending": ssh_pending(), "keys": keys, "environment": data["environment"]}
+
+
+APPLY = {"auto-updates": auto_updates_apply, "fail2ban": fail2ban_apply, "kernel": kernel_apply, "auditd": auditd_apply}
+UNDO = {"auto-updates": auto_updates_undo, "fail2ban": fail2ban_undo, "kernel": kernel_undo, "auditd": auditd_undo}
+
+
+def controls_apply(request):
+    ids = request.get("ids")
+    if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
+        raise RuntimeError("Choose at least one control.")
+    state = {c["id"]: c for c in controls_state()["controls"]}
+    unknown = [i for i in ids if i not in state]
+    if unknown:
+        raise RuntimeError("Unknown control: " + ", ".join(unknown))
+    refused = [f"{state[i]['title']}: {state[i]['reason']}" for i in ids if not state[i]["available"]]
+    if refused:
+        raise RuntimeError("Not applied. " + " ".join(refused))
+    results = []
+    ssh_ids = [i for i in ids if i in SSH_SETTINGS]
+    if ssh_ids:
+        try:
+            ssh_change(add=ssh_ids)
+            results += [{"id": i, "ok": True} for i in ssh_ids]
+            log_change(f"applied {', '.join(CONTROL_TITLES[i] for i in ssh_ids)}", ssh_dropin_text(ssh_dropin_controls()))
+        except RuntimeError as e:
+            results += [{"id": i, "ok": False, "error": str(e)} for i in ssh_ids]
+    for i in ids:
+        if i in SSH_SETTINGS:
+            continue
+        try:
+            detail = lock_empty() if i == "lock-empty" else APPLY[i]()
+            results.append({"id": i, "ok": True})
+            log_change(f"applied {CONTROL_TITLES[i]}", "\n".join(state[i]["changes"]) + (f"\nLocked: {', '.join(detail)}" if isinstance(detail, list) else ""))
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            results.append({"id": i, "ok": False, "error": str(e)})
+            log_change(f"couldn't apply {CONTROL_TITLES[i]}", str(e))
+    return {"results": results, "pending": ssh_pending()}
+
+
+def controls_undo(request):
+    ident = request.get("id")
+    if ident not in CONTROL_TITLES or ident == "lock-empty":
+        raise RuntimeError("This control can't be undone here.")
+    if ident in SSH_SETTINGS:
+        if ident not in ssh_dropin_controls():
+            raise RuntimeError("Security didn't make this change, so there's nothing to undo.")
+        ssh_change(remove=[ident])
+    else:
+        UNDO[ident]()
+    log_change(f"undid {CONTROL_TITLES[ident]}", f"{CONTROL_TITLES[ident]} is back as it was before Security changed it.")
+    return {"undone": ident, "pending": ssh_pending()}
 
 
 # ---------- Logs: Security's own changes, failed sign-ins and addresses fail2ban blocked ----------
@@ -556,9 +945,18 @@ def main(args):
         return {"version": VERSION}
     if os.geteuid() != 0:
         raise RuntimeError("This needs administrative access.")
-    commands = {"checks": checks, "about": about, "migrate": migrate, "logs-info": logs_info, "logs-clear": logs_clear}
+    commands = {"checks": checks, "about": about, "migrate": migrate, "logs-info": logs_info, "logs-clear": logs_clear,
+                "controls": controls_state, "ssh-keep": ssh_keep, "ssh-revert": ssh_revert}
+    with_request = {"apply": controls_apply, "undo": controls_undo}
     if len(args) == 1 and args[0] in commands:
         return commands[args[0]]()
+    if len(args) == 1 and args[0] in with_request:
+        request = json.loads(sys.stdin.read(64 * 1024) or "{}")
+        if not isinstance(request, dict):
+            raise RuntimeError("Invalid request.")
+        return with_request[args[0]](request)
+    if args == ["ssh-revert", "timeout"]:
+        return ssh_revert("timeout")
     if len(args) == 2 and args[0] == "logs-keep":
         return logs_keep(args[1])
     if len(args) == 2 and args[0] == "logs" and args[1].isdigit():
@@ -571,7 +969,7 @@ def main(args):
 if __name__ == "__main__":
     try:
         lock = None
-        if sys.argv[1:2] and sys.argv[1] in ("logs-keep", "logs-clear", "migrate"):
+        if sys.argv[1:2] and sys.argv[1] in ("logs-keep", "logs-clear", "migrate", "apply", "undo", "ssh-keep", "ssh-revert"):
             ensure()
             lock = open(STATE / "lock", "w")
             fcntl.flock(lock, fcntl.LOCK_EX)

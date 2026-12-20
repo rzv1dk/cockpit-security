@@ -1,8 +1,6 @@
 # Security for Cockpit
 
-A [Cockpit](https://cockpit-project.org/) page that checks how well an Ubuntu server is locked down: SSH, the firewall, automatic updates, sign-in protection, accounts, kernel protections and what's open to the network. Each check says what it found and, when something needs attention, how to fix it. It uses the same layout as the other plugins in the collection (Updates, Network, Scheduled Tasks, Webhooks, Storage Console, Cloud Sync and Media Manager), and appears under **System** in Cockpit's menu as **Security**.
-
-This first version only checks. Checking reads settings and changes nothing.
+A [Cockpit](https://cockpit-project.org/) page that checks how well an Ubuntu server is locked down (SSH, the firewall, automatic updates, sign-in protection, accounts, kernel protections and what's open to the network) and applies the controls that fix what it finds. Every control shows exactly what it will change before it changes anything, is recorded with who applied it, and can be undone (except locking accounts). It uses the same layout as the other plugins in the collection (Updates, Network, Scheduled Tasks, Webhooks, Storage Console, Cloud Sync and Media Manager), and appears under **System** in Cockpit's menu as **Security**.
 
 ## Shared with the other plugins
 
@@ -13,7 +11,9 @@ This first version only checks. Checking reads settings and changes nothing.
 
 ### Overview
 
-A score (the share of checks that pass), a tile for each of SSH, Firewall, Updates and Sign-in protection, and every check grouped by area with its result: **Pass**, **Warning**, **Fail**, **Info** (worth knowing, not scored) or **Host** (see below). Click a tile, or use **Show**, to see one area or only what needs attention. **Check again** reads everything afresh.
+A score (the share of checks that pass), a tile for each of SSH, Firewall, Updates and Sign-in protection, and every check grouped by area with its result: **Pass**, **Warning**, **Fail**, **Info** (worth knowing, not scored) or **Host** (see below). Click a tile, or use **Show**, to see one area or only what needs attention. **Check again** reads everything afresh; checking changes nothing.
+
+Under each check that needs attention, **Fix** opens the control that fixes it, or, for the firewall, Network's Firewall page. **Lock down** lists every control that is off and can be applied here, each with what it changes and any warning; **Recommended** chooses the safe ones and **Strict** adds SSH keys only and system auditing. **Apply** makes the chosen changes together.
 
 | Area | What is checked |
 | --- | --- |
@@ -27,23 +27,38 @@ A score (the share of checks that pass), a tile for each of SSH, Firewall, Updat
 
 **Containers.** In an LXC (or other) container, the kernel belongs to the machine the container runs on, such as a Proxmox host, so the kernel, AppArmor and auditing checks show as **Host** and don't count towards the score. Set those on the host.
 
+### Controls
+
+| Control | What it changes | Undo |
+| --- | --- | --- |
+| SSH: safe defaults | root signs in with a key only, accounts with no password can't sign in, 4 attempts per connection (`/etc/ssh/sshd_config.d/00-cockpit-security.conf`) | Yes |
+| SSH: keys only (Strict) | SSH accepts keys only, never passwords; refused while no account has an SSH key. Cockpit's own sign-in isn't affected | Yes |
+| Automatic security updates | installs unattended-upgrades and turns it on (`/etc/apt/apt.conf.d/20auto-upgrades`) | Yes: the file goes back to what it was |
+| Block repeated failed sign-ins | installs fail2ban with the sshd jail reading the journal (`/etc/fail2ban/jail.d/cockpit-security.local`) | Yes: stopped, jail removed |
+| Kernel protections | the memory and network settings the Overview checks (`/etc/sysctl.d/60-cockpit-security.conf`), applied at once | Yes: the old values come back |
+| System auditing (Strict) | installs and starts auditd | Yes: stopped |
+| Lock accounts with no password | `passwd -l` for each account with an empty password | No: set a password to use one again |
+
+**SSH changes can't lock you out.** The settings are checked with `sshd -t` and read back with `sshd -T` (if another setting takes priority, the change is undone at once and says which). Then a banner counts down two minutes: open a new SSH session, check you can still sign in, and click **Keep changes**. If you don't, a systemd timer puts the old settings back. Undoing a control (loosening) needs no countdown.
+
+**Containers.** Kernel protections and auditing can't be applied in a container; set them on the machine it runs on. The firewall is changed in Network, and restarts in Cockpit's Overview. Extra root accounts, sudo rules and AppArmor are left to change by hand.
+
 ### Logs
 
 Every change made in Security with who made it, failed sign-ins over SSH and to Cockpit (from the journal), and addresses fail2ban blocked and unblocked (from `/var/log/fail2ban.log`), filtered by type, time and search.
 
 ### Settings
 
-Where Security keeps its records, and links to the plugins that make the changes its checks suggest: the firewall in Network, and automatic updates in Updates.
+Where Security keeps its records, and links to Network's Firewall page and to Updates.
 
 ## How it works
 
-Security opens only with Cockpit's administrative access: in limited access it shows a lock screen and reads nothing. It is installed into your own account, so other accounts don't see it. The checks run a small root helper, `/usr/local/sbin/cockpit-security-runner`, through Cockpit's administrative access. It takes no input other than its command, never runs a shell, and in this version only reads settings.
+Security opens only with Cockpit's administrative access: in limited access it shows a lock screen and reads nothing. It is installed into your own account, so other accounts don't see it. The checks and controls run a small root helper, `/usr/local/sbin/cockpit-security-runner`, through Cockpit's administrative access. It accepts only the names of its own controls, never runs a shell, writes only the files listed above, and records every change with who made it in `/var/log/cockpit-security`. Removing Security leaves the controls you applied in place: undo them first on the Controls page if you want them gone.
 
 ## Planned
 
-- **Lockdown profiles** (for example Baseline, Hardened and Emergency) that apply the changes the checks suggest, with a preview first and an undo.
-- **Changes that can't lock you out.** Any change to SSH or the firewall has to be kept within 60 seconds or it is undone automatically, and Tailscale and Cockpit's own port stay reachable.
-- **SSH** and **Sign-in protection** pages, and an **Audit** report against a published benchmark such as the CIS Ubuntu Benchmark.
+- **Emergency lockdown**: close everything except Tailscale and Cockpit in one step, through Network's firewall and its 60-second undo.
+- An **Audit** report against a published benchmark such as the CIS Ubuntu Benchmark, exportable.
 
 ## Install
 
@@ -53,11 +68,11 @@ The easiest way is **Updates → Plugins → Install** if you use [Updates](http
 curl -fsSL https://github.com/rzv1dk/cockpit-security/releases/latest/download/install.sh | sh
 ```
 
-It uses the installer shared by all the plugins, asks for `sudo`, and installs the page into your account's Cockpit folder (`~/.local/share/cockpit/cockpit-security`) and the helper into `/usr/local/sbin`. Add `-s -- --remove` after `sh` to remove it again; removing it changes nothing on the server.
+It uses the installer shared by all the plugins, asks for `sudo`, and installs the page into your account's Cockpit folder (`~/.local/share/cockpit/cockpit-security`) and the helper into `/usr/local/sbin`. Add `-s -- --remove` after `sh` to remove it again; controls you applied stay in place.
 
 ## Tests
 
-`python3 tests/runner.test.py` checks each check against sample settings (SSH, firewall, accounts, kernel in a container and on a machine, listening ports and fail2ban's log) without reading or changing anything on the machine. `python3 tests/logs.test.py` checks log retention. `python3 tests/ui/ui.test.py` opens every page in headless Chrome against sample data and checks that the pages only read (needs `pip install playwright` and Google Chrome; `UI_SHOTS=folder` saves screenshots). The release workflow runs all three.
+`python3 tests/runner.test.py` checks each check against sample settings (SSH, firewall, accounts, kernel in a container and on a machine, listening ports and fail2ban's log), and the controls in a temporary folder: SSH keep, undo and refusal when another setting wins, the key check, kernel and automatic updates apply and undo, and refused requests. `python3 tests/logs.test.py` checks log retention. `python3 tests/ui/ui.test.py` opens every page in headless Chrome against sample data: nothing changes until asked, Fix and Lock down send exactly the chosen controls, the SSH countdown runs and Keep sends keep, and Undo asks first (needs `pip install playwright` and Google Chrome; `UI_SHOTS=folder` saves screenshots). The release workflow runs all three.
 
 ## Releases
 

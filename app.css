@@ -26,3 +26,29 @@
 .log-toolbar input[type=search] { width: 220px; }
 .about-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px 24px; margin-bottom: 8px; }
 .about-row .mono { word-break: break-all; }
+
+/* Fix buttons under a check, and the Controls page. */
+.check-table .fix { margin-top: 8px; }
+.control-table { table-layout: fixed; width: 100%; }
+.control-table col.c-control { width: 14rem; }
+.control-table col.c-state { width: 8rem; }
+.control-table col.c-act { width: 11rem; }
+.control-table td { vertical-align: top; }
+.control-table td.act { text-align: right; white-space: nowrap; }
+.control-table td.act .btn + .btn { margin-left: 6px; }
+ul.changes { margin: 6px 0 0; padding-left: 18px; color: var(--muted); font-size: 12px; }
+ul.changes li { overflow-wrap: anywhere; }
+
+/* Lock down dialog. */
+.presets { gap: 8px; margin-bottom: 8px; }
+.lock-list { display: grid; gap: 8px; }
+.lock-item { display: flex; gap: 12px; align-items: flex-start; padding: 12px; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
+.lock-item.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 6%, transparent); }
+.lock-item input { margin-top: 3px; }
+.lock-item .name { font-weight: 600; }
+.lock-warn { display: flex; gap: 6px; align-items: flex-start; margin-top: 6px; color: var(--warn); font-size: 12px; }
+.lock-warn .ic { width: 14px; height: 14px; flex: none; margin-top: 1px; }
+
+/* SSH changes waiting to be kept. */
+.banner.pending { margin-bottom: 16px; }
+#ssh-countdown { font-variant-numeric: tabular-nums; }

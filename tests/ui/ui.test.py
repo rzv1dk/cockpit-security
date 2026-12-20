@@ -44,12 +44,12 @@ window.checkReply = window.checkReply || {at: NOW, timezone: "Etc/UTC",
   summary: {pass: 6, warn: 2, fail: 2, info: 1, host: window.onMachine ? 0 : 4, score: 60},
   listening: [{port: 22, proto: "tcp", process: "sshd"}, {port: 9090, proto: "tcp", process: "systemd"}],
   checks: [
-    c("ssh-passwords", "SSH", "Password sign-in", "fail", "SSH accepts passwords, which can be guessed.", "Set PasswordAuthentication no once your SSH key works."),
+    {...c("ssh-passwords", "SSH", "Password sign-in", "fail", "SSH accepts passwords, which can be guessed.", "Set PasswordAuthentication no once your SSH key works."), control: "ssh-keys-only"},
     c("ssh-root", "SSH", "root sign-in", "pass", "root can sign in over SSH with a key only."),
-    c("firewall", "Firewall", "Firewall", "fail", "The firewall is off.", "Turn on the firewall in Network > Firewall."),
+    {...c("firewall", "Firewall", "Firewall", "fail", "The firewall is off.", "Turn on the firewall in Network > Firewall."), control: "network:firewall"},
     c("auto-updates", "Updates", "Automatic security updates", "pass", "Security updates install automatically."),
     c("reboot", "Updates", "Restart needed", "warn", "A restart is needed to finish installing updates (linux-libc-dev).", "Restart this server when convenient."),
-    c("fail2ban", "Sign-in protection", "Repeated failed sign-ins", "warn", "Nothing blocks addresses that keep failing to sign in.", "Install fail2ban."),
+    {...c("fail2ban", "Sign-in protection", "Repeated failed sign-ins", "warn", "Nothing blocks addresses that keep failing to sign in.", "Install fail2ban."), control: "fail2ban"},
     c("uid0", "Accounts", "Extra administrator accounts", "pass", "Only root has user ID 0."),
     c("empty-passwords", "Accounts", "Accounts without a password", "pass", "Every account has a password or is locked."),
     c("sudo-nopasswd", "Accounts", "sudo without a password", "pass", "sudo always asks for a password."),
@@ -57,8 +57,18 @@ window.checkReply = window.checkReply || {at: NOW, timezone: "Etc/UTC",
       ["kernel-memory", "kernel-network", "apparmor", "auditd"].map(id => c(id, "Kernel", id, "host", "Managed by the host."))),
     c("listening", "Services", "Open to the network", "info", "2 ports accept connections from other machines: 22/tcp (sshd), 9090/tcp (systemd)."),
   ]};
+const ctl = (id, title, area, state, extra = {}) => ({id, title, area, state, description: `${title} description`, changes: [`change for ${id}`],
+    checks: [], managed: false, available: true, reason: "", warning: "", canUndo: false, recommended: true, ...extra});
+window.controlsReply = window.controlsReply || {pending: null, keys: ["alice"], environment: {container: true, virt: "lxc"}, controls: [
+    ctl("ssh-defaults", "SSH: safe defaults", "SSH", "on", {managed: true, canUndo: true}),
+    ctl("ssh-keys-only", "SSH: keys only", "SSH", "off", {recommended: false, warning: "Accounts with a key: alice."}),
+    ctl("auto-updates", "Automatic security updates", "Updates", "on"),
+    ctl("fail2ban", "Block repeated failed sign-ins", "Sign-in protection", "off"),
+    ctl("kernel", "Kernel protections", "Kernel", "n/a", {available: false, reason: "This is a container: set these on the machine it runs on."}),
+    ctl("auditd", "System auditing", "Kernel", "n/a", {available: false, reason: "This is a container.", recommended: false}),
+    ctl("lock-empty", "Lock accounts with no password", "Accounts", "on", {available: false, reason: "Every account has a password or is locked."})]};
 window.stubSpawn = (argv, input, opts) => {
-    window.ranCommands.push({ argv, admin: opts.superuser === "require" });
+    window.ranCommands.push({ argv, admin: opts.superuser === "require", input });
     if (argv[0] === "curl") return argv[argv.length - 1].includes("api.github.com") ? JSON.stringify({tag_name: "v0.1.0"}) : "0.1.0\n";
     if (argv[0] === "/usr/local/sbin/cockpit-security-runner") {
         const cmd = argv[1];
@@ -67,6 +77,12 @@ window.stubSpawn = (argv, input, opts) => {
             {at: NOW - 300, type: "change", level: "info", title: "Security: log retention changed", message: "by tester", ref: "20261215T101500Z-0a1b2c3d"},
             {at: NOW - 600, type: "signin", level: "warning", title: "Failed sign-in from 203.0.113.9 (SSH)", message: "Failed password for invalid user admin from 203.0.113.9 port 50122 ssh2"},
             {at: NOW - 900, type: "ban", level: "warning", title: "Blocked 203.0.113.9", message: "fail2ban jail sshd"}]}); }
+        if (cmd === "controls") return JSON.stringify(window.controlsReply);
+        if (cmd === "apply") { window.applied = JSON.parse(input).ids; const ssh = window.applied.some(i => i.startsWith("ssh"));
+            window.controlsReply.pending = ssh ? {expires: NOW + 120, seconds: 120, changes: window.applied.filter(i => i.startsWith("ssh"))} : null;
+            return JSON.stringify({results: window.applied.map(id => ({id, ok: true})), pending: window.controlsReply.pending}); }
+        if (cmd === "undo") { window.undone = JSON.parse(input).id; return JSON.stringify({undone: window.undone, pending: null}); }
+        if (cmd === "ssh-keep" || cmd === "ssh-revert") { window.sshAction = cmd; window.controlsReply.pending = null; return JSON.stringify({kept: true}); }
         if (cmd === "log") return JSON.stringify({text: "log retention changed\nBy: tester\n"});
         if (cmd === "logs-info") return JSON.stringify({keepDays: 90, choices: [7, 30, 90, 180, 365, 0], records: 1});
         if (cmd === "about") return JSON.stringify({version: "0.1.0", runner: "/usr/local/sbin/cockpit-security-runner", settings: "/etc/cockpit-security",
@@ -76,7 +92,7 @@ window.stubSpawn = (argv, input, opts) => {
     return "";
 };
 """
-PAGES = {"overview": "Overview", "logs": "Logs", "settings": "Settings"}
+PAGES = {"overview": "Overview", "controls": "Controls", "logs": "Logs", "settings": "Settings"}
 
 with tempfile.TemporaryDirectory() as folder:
     web = Path(folder)
@@ -107,7 +123,7 @@ with tempfile.TemporaryDirectory() as folder:
             page.on("pageerror", lambda e: errors.append(str(e)))
             page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
             page.on("dialog", lambda d: d.accept())
-            page.add_init_script(setup + SERVER)
+            page.add_init_script("window.kitTestConfirm = q => { (window.confirmed = window.confirmed || []).push(q.title); return true; };" + setup + SERVER)
             return page
 
         def helper_calls(page):
@@ -144,7 +160,46 @@ with tempfile.TemporaryDirectory() as folder:
         page.click("button:has-text('Check again')")
         page.wait_for_function(f"window.ranCommands.filter(c => c.argv[1] === 'checks').length > {before}", timeout=5000)
         assert all(c["admin"] for c in helper_calls(page)), "every helper call needs administrative access"
-        assert not any(c["argv"][1] not in ("checks", "logs", "log", "logs-info", "about") for c in helper_calls(page)), "the pages only read"
+        assert not any(c["argv"][1] not in ("checks", "controls", "logs", "log", "logs-info", "about") for c in helper_calls(page)), "nothing changes until asked"
+
+        # Fix buttons: Security's own control, or the page that manages it.
+        page.goto(f"{base}?n=13#/overview")
+        page.wait_for_selector(".check-table .fix", timeout=10000)
+        assert page.locator(".check-table button:has-text('Open Network > Firewall')").count() == 1
+        page.click(".check-table button:has-text('Fix: Block repeated failed sign-ins')")
+        page.wait_for_selector(".modal .lock-item", timeout=5000)
+        assert page.locator(".modal .lock-item").count() == 1 and page.locator(".modal .lock-item:has-text('change for fail2ban')").count() == 1
+        page.click(".modal button:has-text('Apply 1 control')")
+        page.wait_for_function("window.applied && window.applied.join() === 'fail2ban'", timeout=5000)
+        page.wait_for_selector(".modal", state="detached", timeout=5000)
+
+        # Lock down: Recommended leaves out keys only; Strict adds it, then the SSH changes wait to be kept.
+        page.click(".page-head button:has-text('Lock down')")
+        page.wait_for_selector(".modal .lock-item", timeout=5000)
+        assert page.locator(".modal .lock-item").count() == 2, "only controls that are off and can be applied"
+        assert page.locator(".modal .lock-item.on").count() == 1 and page.locator(".modal .lock-item.on:has-text('Block repeated failed sign-ins')").count() == 1
+        page.click(".modal button:has-text('Strict')")
+        assert page.locator(".modal .lock-item.on").count() == 2 and page.locator(".modal .lock-warn:has-text('alice')").count() == 1
+        page.click(".modal button:has-text('Apply 2 controls')")
+        page.wait_for_function("window.applied && window.applied.length === 2", timeout=5000)
+        assert sorted(page.evaluate("window.applied")) == ["fail2ban", "ssh-keys-only"]
+        page.wait_for_selector(".banner.pending:has-text('Keep the SSH changes')", timeout=5000)
+        first = page.locator("#ssh-countdown").inner_text()
+        page.wait_for_timeout(1500)
+        assert page.locator("#ssh-countdown").inner_text() != first, "the countdown runs"
+        page.click(".banner.pending button:has-text('Keep changes')")
+        page.wait_for_function("window.sshAction === 'ssh-keep'", timeout=5000)
+        page.wait_for_selector(".banner.pending", state="detached", timeout=5000)
+
+        # Controls: apply, undo, and why a control can't be applied here.
+        page.goto(f"{base}?n=14#/controls")
+        page.wait_for_selector(".control-table", timeout=10000)
+        assert page.locator(".control-table tbody tr").count() == 7
+        assert page.locator(".control-table :text('This is a container: set these on the machine it runs on.')").count() == 1
+        assert page.locator(".control-table button:has-text('Undo')").count() == 1
+        page.click(".control-table button:has-text('Undo')")
+        page.wait_for_function("window.confirmed && window.confirmed.includes('Undo SSH: safe defaults')", timeout=5000)
+        page.wait_for_function("window.undone === 'ssh-defaults'", timeout=5000)
 
         # Logs: changes with details, failed sign-ins and blocked addresses, filtered by type.
         page.goto(f"{base}?n=11#/logs")
@@ -191,4 +246,4 @@ with tempfile.TemporaryDirectory() as folder:
         browser.close()
     server.shutdown()
     assert not errors, "\n".join(errors)
-print("All 3 Security pages drew without errors; the Overview's checks, score, filters and container notice, Logs and Settings work.")
+print("All 4 Security pages drew without errors; checks, score, filters, Fix buttons, Lock down (Recommended and Strict), the SSH keep countdown, Controls (apply and undo), Logs and Settings work.")
