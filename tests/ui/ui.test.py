@@ -240,8 +240,23 @@ with tempfile.TemporaryDirectory() as folder:
         page.wait_for_function("window.logArgs && window.logArgs[0] === '168'", timeout=5000)
         page.wait_for_selector(".ck-logs select:not([disabled])", timeout=5000)
 
+        # A page whose script is missing (an older installer left firewall.js out) says so when its link is clicked.
+        missing = browser.new_page(viewport={"width": 1280, "height": 900})
+        missing_errors = []
+        missing.on("pageerror", lambda e: missing_errors.append(str(e)))  # the 404 itself is expected, script errors aren't
+        missing.add_init_script(SERVER)
+        missing.route("**/firewall.js", lambda route: route.fulfill(status=404, body=""))
+        missing.goto(f"{base}?n=29#/overview")
+        missing.wait_for_selector(".sidebar a[href='#/firewall']", timeout=10000)
+        missing.click(".sidebar a[href='#/firewall']")
+        missing.wait_for_selector(".banner.bad:has-text('firewall.js') >> text=Reinstall Security", timeout=10000)
+        assert not missing_errors, missing_errors
+        missing.close()
+
         # Firewall (moved here from Network): rules table, rule editor, rollback, Delete selected and other ufw rules.
-        page.goto(f"{base}?n=30#/firewall")
+        page.goto(f"{base}?n=30#/overview")
+        page.wait_for_selector(".sidebar a[href='#/firewall']", timeout=10000)
+        page.click(".sidebar a[href='#/firewall']")
         page.wait_for_selector(".fw-table tr:has-text('AllowTailscaleCockpit') >> text=Tailscale", timeout=10000)
         assert page.locator(".fw-table tr:has-text('Limit-2222-tcp') >> text=\"Limit\"").count() == 1
         # Match counts per rule (0 for a rule nothing has matched; none for ufw's built-in rules), and a reset.

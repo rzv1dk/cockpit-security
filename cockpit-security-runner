@@ -21,7 +21,7 @@ import time
 import uuid
 from pathlib import Path
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 RUNNER = "/usr/local/sbin/cockpit-security-runner"
 ETC = Path("/etc/cockpit-security")
 STATE = Path("/var/lib/cockpit-security")
