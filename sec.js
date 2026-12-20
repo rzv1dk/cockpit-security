@@ -3,7 +3,7 @@
 "use strict";
 
 const SEC = (() => {
-    const PLUGIN_VERSION = "0.3.0";
+    const PLUGIN_VERSION = "0.3.1";
     const REPO = "rzv1dk/cockpit-security";
     const RUNNER = "/usr/local/sbin/cockpit-security-runner";
 

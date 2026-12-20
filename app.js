@@ -160,7 +160,7 @@ function render() {
                         onclick: e => { e.preventDefault(); cockpit.location.go([id]) },
                     }, icon(ic), h("span", {}, label))),
                 ])),
-                h("main", { class: "content" }, pendingBanner(), (PAGES[S.page] || PAGES.overview)())));
+                h("main", { class: "content" }, pendingBanner(), (PAGES[S.page] || missingPage(S.page))())));
     if (fk) {
         const el = document.querySelector(`#app [data-fk="${fk}"]`);
         if (el) { el.focus(); if (pos !== undefined && pos !== null && el.setSelectionRange) el.setSelectionRange(pos, pos) }
@@ -181,13 +181,20 @@ function loadPage(again = false) {
     if (S.admin !== true) return;
     if (S.page === "overview" && (again || !S.checks)) void loadChecks();
     if ((S.page === "overview" || S.page === "controls") && (again || !S.controls)) void loadControls();
-    if (S.page === "firewall") void loadFirewall();
+    if (S.page === "firewall" && typeof loadFirewall === "function") void loadFirewall();
     if (S.page === "logs") void loadLogs();
     if (S.page === "settings") void loadAbout();
 }
+/* A page in the sidebar whose script didn't load (for example, left out by an older installer) says so,
+   rather than the link doing nothing. */
+const PAGE_FILES = { firewall: "firewall.js" };
+const missingPage = id => () => [pageHead(NAV.flatMap(([, items]) => items).find(([key]) => key === id)?.[1] || "Page", ""),
+    banner("bad", "warn", h("strong", {}, "This page didn't load."), ` Its file (${PAGE_FILES[id] || `${id}.js`}) is missing from this install of Security. `,
+        "Reinstall Security in Updates > Plugins to put it back.")];
 function route() {
     const p = cockpit.location.path[0];
-    S.page = PAGES[p] ? p : "overview";
+    const listed = NAV.some(([, items]) => items.some(([key]) => key === p));
+    S.page = PAGES[p] || listed ? p : "overview";
     render();
     loadPage();
 }
