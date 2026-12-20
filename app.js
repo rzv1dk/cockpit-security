@@ -37,6 +37,9 @@ const ICONS = {
     lock: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
     warn: '<path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18h.01"/>',
     info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5h.01"/>',
+    download: '<path d="M12 4v11M7 10l5 5 5-5"/><path d="M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/>',
+    upload: '<path d="M12 15V4M7 9l5-5 5 5"/><path d="M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/>',
+    globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.7 3.8 5.7 3.8 9s-1.3 6.3-3.8 9c-2.5-2.7-3.8-5.7-3.8-9S9.5 5.7 12 3z"/>',
     server: '<rect x="3" y="4" width="18" height="7" rx="1.5"/><rect x="3" y="13" width="18" height="7" rx="1.5"/><path d="M7 7.5h.01M7 16.5h.01"/>',
     sliders: '<path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/>',
     clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
@@ -88,31 +91,46 @@ function dialog({ title, render: body, actions, size = "" }) {
     draw();
     return ctl;
 }
-function modal(titleText, content) {
+/* A simple dialog: with action, a button labelled label runs it (errors stay in the dialog); without, just Close. */
+function modal(titleText, content, label, action) {
+    const err = h("div", { class: "err", role: "alert" });
+    const submit = action ? button(label, save, { kind: "primary" }) : null;
     const overlay = h("div", { class: "overlay" },
         h("div", { class: "modal", role: "dialog", "aria-label": titleText },
             h("div", { class: "modal-head" }, titleText, h("span", { class: "spacer" }), iconBtn("close", "Close", () => close())),
             h("div", { class: "modal-body" }, content),
-            h("div", { class: "modal-foot" }, button("Close", () => close()))));
+            h("div", { class: "modal-foot" }, err, button(action ? "Cancel" : "Close", () => close()), submit)));
     const esc = e => { if (e.key === "Escape") close() };
     function close() { overlay.remove(); document.removeEventListener("keydown", esc) }
+    async function save() {
+        err.textContent = ""; submit.disabled = true;
+        try { await action(); close() }
+        catch (e) { err.textContent = e.message }
+        finally { submit.disabled = false }
+    }
     document.addEventListener("keydown", esc);
     document.body.append(overlay);
     return overlay;
 }
+/* Shared with the Firewall page (which came from Network): the same helpers under Network's names. */
+const title = (name, description, ...right) => pageHead(name, description, ...right);
+const note = (kind, ...content) => banner(kind, kind === "bad" || kind === "warn" ? "warn" : "info", ...content);
+const btn = (label, onclick, { kind = "", ic, disabled, title: tip } = {}) => button(label, onclick, { kind, ic, disabled, title: tip });
+const ask = (message, { title: heading = "Are you sure?", label = "OK", danger = false } = {}) => Kit.confirm({ title: heading, message, confirmLabel: label, danger });
 
 /* ---------------- state and navigation ---------------- */
 
-const S = { page: "overview", admin: null, checks: null, controls: null, pending: null, logs: null, about: null, err: {}, busy: {}, area: "all" };
+const S = { page: "overview", admin: null, checks: null, controls: null, pending: null, logs: null, about: null, err: {}, busy: {}, area: "all",
+    fw: null, fwError: "", fwBusy: false, fwWorking: false, fwDirection: "inbound", fwSearch: "" };
 const PAGES = {};
 const NAV = [
-    ["", [["overview", "Overview", "shield"], ["controls", "Controls", "sliders"]]],
+    ["", [["overview", "Overview", "shield"], ["controls", "Controls", "sliders"], ["firewall", "Firewall", "wall"]]],
     ["System", [["logs", "Logs", "logs"], ["settings", "Settings", "gear"]]],
 ];
 
 /* Without administrative access Security shows nothing about the server: everything is dropped from memory. */
 function forgetData() {
-    Object.assign(S, { checks: null, controls: null, pending: null, logs: null, about: null });
+    Object.assign(S, { checks: null, controls: null, pending: null, logs: null, about: null, fw: null });
     S.err = {};
 }
 
@@ -163,6 +181,7 @@ function loadPage(again = false) {
     if (S.admin !== true) return;
     if (S.page === "overview" && (again || !S.checks)) void loadChecks();
     if ((S.page === "overview" || S.page === "controls") && (again || !S.controls)) void loadControls();
+    if (S.page === "firewall") void loadFirewall();
     if (S.page === "logs") void loadLogs();
     if (S.page === "settings") void loadAbout();
 }

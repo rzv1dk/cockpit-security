@@ -52,3 +52,27 @@ ul.changes li { overflow-wrap: anywhere; }
 /* SSH changes waiting to be kept. */
 .banner.pending { margin-bottom: 16px; }
 #ssh-countdown { font-variant-numeric: tabular-nums; }
+
+/* Firewall (moved here from Network) */
+.fw-pending { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.fw-pending-text { flex: 1 1 320px; }
+.fw-pending .fw-secs { font-variant-numeric: tabular-nums; font-weight: 600; }
+.fw-switch-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 12px 0 16px; }
+.fw-table col.c-hits { width: 5.5rem; }
+table.grid.fw-table th.num, table.grid.fw-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
+/* Row buttons on one line, the same size, Delete last. */
+.fw-table col.c-port { width: 7.5rem; }
+.fw-table col.c-fwact { width: 14.5rem; }
+.fw-actions { display: inline-flex; gap: 6px; justify-content: flex-end; }
+.fw-actions > .btn { width: auto; padding: 0 10px; }
+@media (min-width: 1500px) { .fw-table col.c-fwact { width: 14.5rem; } .fw-actions { display: inline-flex; } }
+.fw-table col.c-prio { width: 4.2rem; }
+.fw-table col.c-port { width: 6.5rem; }
+.fw-table col.c-end { width: 7.5rem; }
+.fw-table col.c-hits { width: 4.8rem; }
+
+/* Firewall: choose several rules to delete at once. */
+.fw-table col.c-sel { width: 2rem; }
+.fw-table td.sel, .fw-table th.sel, .foreign td.sel { width: 2rem; text-align: center; padding-left: 8px; padding-right: 0; }
+input.pick { margin: 0; }
+table.grid tr.picked td { background: color-mix(in srgb, var(--accent) 7%, transparent); }

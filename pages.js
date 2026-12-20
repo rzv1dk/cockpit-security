@@ -51,7 +51,7 @@ function checksTable(list) {
 
 /* The button under a check that needs fixing: Security's own control, or the page that manages it. */
 function fixButton(c) {
-    if (c.control === "network:firewall") return h("div", { class: "fix" }, button("Open Network > Firewall", () => cockpit.jump("/cockpit-network/firewall")));
+    if (c.control === "page:firewall") return h("div", { class: "fix" }, button("Open Firewall", () => cockpit.location.go(["firewall"]), { ic: "wall" }));
     if (c.control === "updates:security") return h("div", { class: "fix" }, button("Open Updates > Automatic Updates", () => cockpit.jump("/cockpit-updates/schedule")));
     if (c.control === "system:restart") return h("div", { class: "fix" }, button("Open Cockpit's Overview to restart", () => cockpit.jump("/system")));
     const control = S.controls?.controls.find(x => x.id === c.control);
@@ -204,7 +204,7 @@ PAGES.controls = () => {
                 h("td", { class: "act" },
                     c.available && c.state !== "on" ? button("Apply…", () => openLockdown([c.id]), { kind: "primary" }) : null,
                     c.canUndo ? button(S.busy[`undo-${c.id}`] ? "Undoing…" : "Undo", () => void undoControl(c), { disabled: S.busy[`undo-${c.id}`] }) : null)))))),
-        h("p", { class: "help" }, "The firewall is changed in Network > Firewall, automatic security updates in Updates > Automatic Updates, and restarts in Cockpit's Overview. Extra root accounts, sudo rules and AppArmor are left for you to change by hand."),
+        h("p", { class: "help" }, "The firewall has its own page here. Automatic security updates are turned on in Updates > Automatic Updates, and restarts done from Cockpit's Overview. Extra root accounts, sudo rules and AppArmor are left for you to change by hand."),
     ];
 };
 
@@ -241,8 +241,8 @@ function pendingBanner() {
 
 /* ---------------- Logs: Security's changes, failed sign-ins and blocked addresses ---------------- */
 
-const LOG_TYPES = { all: "All", change: "Changes", signin: "Failed sign-ins", ban: "Blocked" };
-const TYPE_BADGES = { change: ["Change", "info"], signin: ["Sign-in", "warn"], ban: ["fail2ban", ""] };
+const LOG_TYPES = { all: "All", change: "Changes", signin: "Failed sign-ins", ban: "fail2ban", firewall: "Firewall" };
+const TYPE_BADGES = { change: ["Change", "info"], signin: ["Sign-in", "warn"], ban: ["fail2ban", ""], firewall: ["Firewall", "warn"] };
 const LOG_HOURS = [[1, "Last hour"], [6, "6 hours"], [24, "24 hours"], [168, "7 days"], [720, "30 days"]];
 async function loadLogs() {
     if (S.busy.logs) return;
@@ -261,7 +261,7 @@ PAGES.logs = () => {
     const list = (data?.entries || []).filter(e => (type === "all" || e.type === type) && (!q || `${e.title} ${e.message}`.toLowerCase().includes(q)));
     const zone = data?.timezone;
     return [
-        pageHead("Logs", "Every change made in Security with who made it, failed sign-ins over SSH and to Cockpit, and addresses fail2ban blocked."),
+        pageHead("Logs", "Every change made in Security with who made it (firewall included), failed sign-ins over SSH and to Cockpit, addresses fail2ban blocked, and what the firewall blocked."),
         zone ? h("p", { class: "help zone-note" }, `Times are in the server's time zone, ${zone}.`) : null,
         S.err.logs ? banner("bad", "warn", S.err.logs) : null,
         panel("Activity",
@@ -306,8 +306,8 @@ PAGES.settings = () => {
     return [
         pageHead("Settings", "Where Security keeps its records, and the plugins that make the other changes its checks suggest."),
         panel("Works with",
-            h("p", {}, "Security applies its own controls (Controls page). The firewall stays in Network and automatic security updates in Updates, so there's one place to change each."),
-            h("div", { class: "toolbar" }, open("Open Network > Firewall", "/cockpit-network/firewall"), open("Open Updates > Automatic Updates", "/cockpit-updates/schedule"))),
+            h("p", {}, "Security manages the firewall (Firewall page) and its own controls (Controls page). Automatic security updates are turned on in Updates, and port forwarding stays in Network, which also shows the firewall read-only."),
+            h("div", { class: "toolbar" }, open("Open Updates > Automatic Updates", "/cockpit-updates/schedule"), open("Open Network > Port forwarding", "/cockpit-network/forwarding"))),
         panel("About",
             a?.error ? banner("bad", "warn", a.error) : null,
             h("div", { class: "about-grid" },
@@ -317,6 +317,6 @@ PAGES.settings = () => {
             a?.version && a.version !== SEC.PLUGIN_VERSION ? banner("warn", "warn", "This page and its helper are different versions. Update Security in Updates > Plugins.") : null,
             h("p", { class: "help" }, "Security is installed, updated and removed in ",
                 h("a", { href: "#", onclick: e => { e.preventDefault(); cockpit.jump("/cockpit-updates/plugins") } }, "Updates > Plugins"),
-                ". Removing it leaves the controls you applied in place; undo them on the Controls page first if you want them gone.")),
+                ". Removing it leaves the firewall and the controls you applied in place; undo them first if you want them gone.")),
     ];
 };

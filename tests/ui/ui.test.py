@@ -46,7 +46,7 @@ window.checkReply = window.checkReply || {at: NOW, timezone: "Etc/UTC",
   checks: [
     {...c("ssh-passwords", "SSH", "Password sign-in", "fail", "SSH accepts passwords, which can be guessed.", "Set PasswordAuthentication no once your SSH key works."), control: "ssh-keys-only"},
     c("ssh-root", "SSH", "root sign-in", "pass", "root can sign in over SSH with a key only."),
-    {...c("firewall", "Firewall", "Firewall", "fail", "The firewall is off.", "Turn on the firewall in Network > Firewall."), control: "network:firewall"},
+    {...c("firewall", "Firewall", "Firewall", "fail", "The firewall is off.", "Turn on the firewall in Network > Firewall."), control: "page:firewall"},
     {...c("auto-updates", "Updates", "Automatic security updates", "warn", "unattended-upgrades isn't installed.", "Turn on automatic security updates in Updates > Automatic Updates."), control: "updates:security"},
     c("reboot", "Updates", "Restart needed", "warn", "A restart is needed to finish installing updates (linux-libc-dev).", "Restart this server when convenient."),
     {...c("fail2ban", "Sign-in protection", "Repeated failed sign-ins", "warn", "Nothing blocks addresses that keep failing to sign in.", "Install fail2ban."), control: "fail2ban"},
@@ -66,6 +66,17 @@ window.controlsReply = window.controlsReply || {pending: null, keys: ["alice"], 
     ctl("kernel", "Kernel protections", "Kernel", "n/a", {available: false, reason: "This is a container: set these on the machine it runs on."}),
     ctl("auditd", "System auditing", "Kernel", "n/a", {available: false, reason: "This is a container.", recommended: false}),
     ctl("lock-empty", "Lock accounts with no password", "Accounts", "on", {available: false, reason: "Every account has a password or is locked."})]};
+const rule = (name, priority, direction, action, ports, protocol, source, extra = {}) => ({name, priority, direction, action,
+    destinationPorts: ports, protocol, source, sourcePorts: "*", destination: {kind: "any"}, iface: "", description: "", ...extra});
+const FW = {installed: true, canInstall: true, firewalld: false, active: true, cockpitPort: 9090, sshPort: 22, timezone: "Etc/UTC",
+    interfaces: ["lo", "eth0", "tailscale0"], lockout: false, access: {cockpit: "some", ssh: "anywhere"},
+    defaults: {incoming: "deny", outgoing: "allow", routed: "deny", ipv6: true, logging: "low"},
+    counters: {available: true, since: Math.floor(Date.now() / 1000) - 3600, hits: {"inbound:ssh": {packets: 1234, bytes: 74040}, "inbound:Limit-2222-tcp": {packets: 7, bytes: 420}}},
+    tags: {Tailscale: ["100.64.0.0/10"], PrivateNetworks: ["10.0.0.0/8"], LocalNetwork: ["192.0.2.0/24"]},
+    rules: [rule("ssh", 100, "inbound", "allow", "22", "tcp", {kind: "any"}), rule("Limit-2222-tcp", 110, "inbound", "limit", "2222", "tcp", {kind: "any"}),
+            rule("AllowTailscaleCockpit", 120, "inbound", "allow", "9090", "tcp", {kind: "tag", tag: "Tailscale"})],
+    foreign: [{spec: "route allow in on wg0 out on eth0", route: true, comment: "", fromApp: ""}], ports: [{port: 22, proto: "tcp", process: "sshd", addresses: ["all"], allowed: "anywhere"}],
+    blocked: [{at: NOW - 60, from: "203.0.113.50", to: "192.0.2.10", proto: "tcp", port: "3389", iface: "eth0"}]};
 window.stubSpawn = (argv, input, opts) => {
     window.ranCommands.push({ argv, admin: opts.superuser === "require", input });
     if (argv[0] === "curl") return argv[argv.length - 1].includes("api.github.com") ? JSON.stringify({tag_name: "v0.1.0"}) : "0.1.0\n";
@@ -76,6 +87,12 @@ window.stubSpawn = (argv, input, opts) => {
             {at: NOW - 300, type: "change", level: "info", title: "Security: log retention changed", message: "by tester", ref: "20261215T101500Z-0a1b2c3d"},
             {at: NOW - 600, type: "signin", level: "warning", title: "Failed sign-in from 203.0.113.9 (SSH)", message: "Failed password for invalid user admin from 203.0.113.9 port 50122 ssh2"},
             {at: NOW - 900, type: "ban", level: "warning", title: "Blocked 203.0.113.9", message: "fail2ban jail sshd"}]}); }
+        const req = input ? JSON.parse(input) : null;
+        if (cmd === "firewall") return JSON.stringify(FW);
+        if (cmd === "firewall-rules") FW.pending = {expires: NOW + 60, seconds: 60, changes: ["firewall-rules save"]};
+        if (cmd === "firewall-counters-reset") { window.countersReset = true; FW.counters = {available: true, since: Math.floor(Date.now() / 1000), hits: {"inbound:ssh": {packets: 0, bytes: 0}}}; return JSON.stringify(FW.counters); }
+        if (cmd === "firewall-confirm" || cmd === "firewall-revert") { (window.changes = window.changes || []).push({c: cmd, req: {}}); delete FW.pending; return JSON.stringify({kept: true}); }
+        if (cmd === "firewall-rules") { (window.changes = window.changes || []).push({c: cmd, req}); return JSON.stringify({changed: "done"}); }
         if (cmd === "controls") return JSON.stringify(window.controlsReply);
         if (cmd === "apply") { window.applied = JSON.parse(input).ids; const ssh = window.applied.some(i => i.startsWith("ssh"));
             window.controlsReply.pending = ssh ? {expires: NOW + 120, seconds: 120, changes: window.applied.filter(i => i.startsWith("ssh"))} : null;
@@ -91,7 +108,7 @@ window.stubSpawn = (argv, input, opts) => {
     return "";
 };
 """
-PAGES = {"overview": "Overview", "controls": "Controls", "logs": "Logs", "settings": "Settings"}
+PAGES = {"overview": "Overview", "controls": "Controls", "firewall": "Firewall", "logs": "Logs", "settings": "Settings"}
 
 with tempfile.TemporaryDirectory() as folder:
     web = Path(folder)
@@ -124,6 +141,9 @@ with tempfile.TemporaryDirectory() as folder:
             page.on("dialog", lambda d: d.accept())
             page.add_init_script("window.kitTestConfirm = q => { (window.confirmed = window.confirmed || []).push(q.title); return true; };" + setup + SERVER)
             return page
+
+        def changes(page):
+            return page.evaluate("window.changes || []")
 
         def helper_calls(page):
             return [c for c in page.evaluate("window.ranCommands") if c["argv"][0] == "/usr/local/sbin/cockpit-security-runner"]
@@ -159,12 +179,15 @@ with tempfile.TemporaryDirectory() as folder:
         page.click("button:has-text('Check again')")
         page.wait_for_function(f"window.ranCommands.filter(c => c.argv[1] === 'checks').length > {before}", timeout=5000)
         assert all(c["admin"] for c in helper_calls(page)), "every helper call needs administrative access"
-        assert not any(c["argv"][1] not in ("checks", "controls", "logs", "log", "logs-info", "about") for c in helper_calls(page)), "nothing changes until asked"
+        assert not any(c["argv"][1] not in ("checks", "controls", "firewall", "logs", "log", "logs-info", "about") for c in helper_calls(page)), "nothing changes until asked"
 
         # Fix buttons: Security's own control, or the page that manages it.
         page.goto(f"{base}?n=13#/overview")
         page.wait_for_selector(".check-table .fix", timeout=10000)
-        assert page.locator(".check-table button:has-text('Open Network > Firewall')").count() == 1
+        page.click(".check-table button:has-text('Open Firewall')")
+        page.wait_for_selector("h1:has-text('Firewall')", timeout=5000)
+        page.goto(f"{base}?n=13b#/overview")
+        page.wait_for_selector(".check-table .fix", timeout=10000)
         page.click(".check-table button:has-text('Open Updates > Automatic Updates')")
         page.wait_for_function("window.jumped === '/cockpit-updates/schedule'", timeout=5000)
         page.click(".check-table button:has-text('Fix: Block repeated failed sign-ins')")
@@ -217,10 +240,58 @@ with tempfile.TemporaryDirectory() as folder:
         page.wait_for_function("window.logArgs && window.logArgs[0] === '168'", timeout=5000)
         page.wait_for_selector(".ck-logs select:not([disabled])", timeout=5000)
 
+        # Firewall (moved here from Network): rules table, rule editor, rollback, Delete selected and other ufw rules.
+        page.goto(f"{base}?n=30#/firewall")
+        page.wait_for_selector(".fw-table tr:has-text('AllowTailscaleCockpit') >> text=Tailscale", timeout=10000)
+        assert page.locator(".fw-table tr:has-text('Limit-2222-tcp') >> text=\"Limit\"").count() == 1
+        # Match counts per rule (0 for a rule nothing has matched; none for ufw's built-in rules), and a reset.
+        assert page.locator(".fw-table tr:has-text('ssh') td.num").first.inner_text() == f"{1234:,}"
+        assert page.locator(".fw-table tr:has-text('AllowTailscaleCockpit') td.num").inner_text() == "0"
+        assert page.locator(".fw-table tr:has-text('DenyAllInBound') td.num").inner_text() == "—"
+        assert page.locator(".fw-counted >> text=Matches: new connections each rule decided since").count() == 1
+        page.locator(".fw-toolbar button:text-is('Reset counts')").click()
+        page.wait_for_function("window.countersReset === true", timeout=10000)
+        assert page.evaluate("window.confirmed.includes('Reset match counts')")
+        page.wait_for_function("document.querySelector(\".fw-table td.num\").textContent === '0'", timeout=10000)
+        page.locator(".fw-toolbar button:text-is('Add')").click()
+        page.select_option(".modal select[aria-label='Service']", "HTTPS")
+        page.locator(".modal button:text-is('Add')").click()
+        page.wait_for_function("(window.changes || []).some(c => c.c === 'firewall-rules')", timeout=10000)
+        page.wait_for_selector(".overlay", state="detached", timeout=10000)
+        # Apply with rollback: the change counts down until it is kept.
+        page.wait_for_selector(".fw-pending >> text=Keep these firewall changes?", timeout=10000)
+        first = int(page.text_content(".fw-pending .fw-secs"))
+        page.wait_for_timeout(2200)
+        assert 55 <= int(page.text_content(".fw-pending .fw-secs")) < first, "the countdown ticks"
+        page.click(".fw-pending button:text-is('Keep changes')")
+        page.wait_for_selector(".fw-pending", state="detached", timeout=10000)
+        assert any(c["c"] == "firewall-confirm" for c in changes(page))
+        # Delete selected: tick two security rules, then one other ufw rule.
+        assert page.locator(".fw-toolbar button:has-text('Delete selected')").count() == 0
+        page.check(".fw-table input[aria-label='Select ssh']")
+        page.check(".fw-table input[aria-label='Select Limit-2222-tcp']")
+        page.locator(".fw-toolbar button:has-text('Delete selected (2)')").click()
+        page.wait_for_function("(window.changes || []).some(c => c.c === 'firewall-rules' && c.req.op === 'delete' && (c.req.names || []).join() === 'ssh,Limit-2222-tcp')", timeout=10000)
+        assert page.evaluate("window.confirmed.includes('Delete 2 rules')")
+        page.check(".fw-table input[aria-label='Select all inbound rules shown']")
+        assert page.locator(".fw-toolbar button:has-text('Delete selected (3)')").count() == 1
+        page.uncheck(".fw-table input[aria-label='Select all inbound rules shown']")
+        page.check(".foreign input[aria-label='Select ufw route allow in on wg0 out on eth0']")
+        page.locator(".panel button:has-text('Delete selected (1)')").click()
+        page.wait_for_function("(window.changes || []).some(c => c.c === 'firewall-rules' && c.req.op === 'delete-other' && (c.req.specs || []).join() === 'route allow in on wg0 out on eth0')", timeout=10000)
+        assert page.is_checked("input[aria-label='Confirm changes']")
+        # A ufw rule made elsewhere is edited as its command.
+        page.click(".foreign tr:has-text('route allow in on wg0') button:text-is('Edit')")
+        assert page.input_value(".modal textarea[aria-label='ufw rule']") == "route allow in on wg0 out on eth0"
+        page.fill(".modal textarea[aria-label='ufw rule']", "route deny in on wg0 out on eth0")
+        page.locator(".modal button:text-is('Save')").click()
+        page.wait_for_function("(window.changes || []).some(c => c.req.op === 'edit-other')", timeout=10000)
+        edit = [c for c in changes(page) if c["req"].get("op") == "edit-other"][0]["req"]
+        assert edit == {"op": "edit-other", "spec": "route allow in on wg0 out on eth0", "newSpec": "route deny in on wg0 out on eth0"}, edit
         # Settings: where things are kept, and the plugins that make the changes.
         page.goto(f"{base}?n=12#/settings")
         page.wait_for_selector(".about-grid:has-text('/var/log/cockpit-security')", timeout=10000)
-        assert page.locator("button:has-text('Open Network > Firewall')").count() == 1
+        assert page.locator("button:has-text('Open Updates > Automatic Updates')").count() == 1
         page.close()
 
         # On a machine (not a container) there's no container notice and kernel checks count.
@@ -247,4 +318,4 @@ with tempfile.TemporaryDirectory() as folder:
         browser.close()
     server.shutdown()
     assert not errors, "\n".join(errors)
-print("All 4 Security pages drew without errors; checks, score, filters, Fix buttons, Lock down (Recommended and Strict), the SSH keep countdown, Controls (apply and undo), Logs and Settings work.")
+print("All 5 Security pages drew without errors; checks, score, filters, Fix buttons, Lock down (Recommended and Strict), the SSH keep countdown, Controls (apply and undo), the Firewall (rules, rollback, Delete selected, other ufw rules), Logs and Settings work.")

@@ -1,6 +1,6 @@
 # Security for Cockpit
 
-A [Cockpit](https://cockpit-project.org/) page that checks how well an Ubuntu server is locked down (SSH, the firewall, automatic updates, sign-in protection, accounts, kernel protections and what's open to the network) and applies the controls that fix what it finds. Every control shows exactly what it will change before it changes anything, is recorded with who applied it, and can be undone (except locking accounts). It uses the same layout as the other plugins in the collection (Updates, Network, Scheduled Tasks, Webhooks, Storage Console, Cloud Sync and Media Manager), and appears under **System** in Cockpit's menu as **Security**.
+A [Cockpit](https://cockpit-project.org/) page that checks how well an Ubuntu server is locked down (SSH, the firewall, automatic updates, sign-in protection, accounts, kernel protections and what's open to the network) applies the controls that fix what it finds, and manages the firewall (ufw). Every control shows exactly what it will change before it changes anything, is recorded with who applied it, and can be undone (except locking accounts). It uses the same layout as the other plugins in the collection (Updates, Network, Scheduled Tasks, Webhooks, Storage Console, Cloud Sync and Media Manager), and appears under **System** in Cockpit's menu as **Security**.
 
 ## Shared with the other plugins
 
@@ -13,12 +13,12 @@ A [Cockpit](https://cockpit-project.org/) page that checks how well an Ubuntu se
 
 A score (the share of checks that pass), a tile for each of SSH, Firewall, Updates and Sign-in protection, and every check grouped by area with its result: **Pass**, **Warning**, **Fail**, **Info** (worth knowing, not scored) or **Host** (see below). Click a tile, or use **Show**, to see one area or only what needs attention. **Check again** reads everything afresh; checking changes nothing.
 
-Under each check that needs attention, **Fix** opens the control that fixes it, or, for the firewall, Network's Firewall page. **Lock down** lists every control that is off and can be applied here, each with what it changes and any warning; **Recommended** chooses the safe ones and **Strict** adds SSH keys only and system auditing. **Apply** makes the chosen changes together.
+Under each check that needs attention, **Fix** opens the control that fixes it, or, for the firewall, the Firewall page. **Lock down** lists every control that is off and can be applied here, each with what it changes and any warning; **Recommended** chooses the safe ones and **Strict** adds SSH keys only and system auditing. **Apply** makes the chosen changes together.
 
 | Area | What is checked |
 | --- | --- |
 | SSH | Password sign-in, root sign-in, empty passwords, keyboard-interactive sign-in and attempts per connection, from the SSH server's effective settings (`sshd -T`). No SSH server installed counts as a pass. |
-| Firewall | Whether ufw is installed and on, and whether new incoming connections are refused unless a rule allows them. The firewall itself is managed in **Network > Firewall**. |
+| Firewall | Whether ufw is installed and on, and whether new incoming connections are refused unless a rule allows them. The firewall itself is managed on the **Firewall** page. |
 | Updates | Whether automatic security updates (unattended-upgrades) are on, and whether a restart is waiting to finish installing updates. |
 | Sign-in protection | Whether fail2ban is running to block addresses that keep failing to sign in. |
 | Accounts | Accounts other than root with user ID 0, accounts with no password, and sudo rules that don't ask for a password. |
@@ -42,7 +42,22 @@ Under each check that needs attention, **Fix** opens the control that fixes it, 
 
 **Containers.** Kernel protections and auditing can't be applied in a container; set them on the machine it runs on.
 
-**Other plugins' settings.** The firewall is changed in Network, automatic security updates in Updates > Automatic Updates (version 0.16.5 or later), and restarts in Cockpit's Overview; the checks' Fix buttons open those pages. Extra root accounts, sudo rules and AppArmor are left to change by hand.
+**Other plugins' settings.** Automatic security updates in Updates > Automatic Updates (version 0.16.5 or later), and restarts in Cockpit's Overview; the checks' Fix buttons open those pages. Extra root accounts, sudo rules and AppArmor are left to change by hand.
+
+### Firewall
+
+**Firewall** manages ufw (Ubuntu's Uncomplicated Firewall) the way an Azure network security group works. It offers to install ufw if it's missing, and warns if firewalld is also running.
+
+- **Matches**: each security rule shows how many new connections it has decided, from the kernel's own counters (packets of a connection that's already allowed pass before the rules, so they aren't counted again). Counting starts again when the server restarts, when the firewall changes (ufw reloads its rules), or with **Reset counts**. ufw's built-in default rules aren't counted.
+
+- **Inbound and outbound security rules**, each with a priority (100 to 4096; lower is checked first, and the first matching rule decides), a name, source (Any, IP addresses or CIDR ranges, or a service tag: Tailscale, private networks, or the server's local network), source ports, destination, destination ports (such as 443, 80,443 or 8000-8100), protocol (Any, TCP or UDP), action (Allow or Deny), an optional interface and a description. **Service** fills in common ports (SSH, HTTPS, Cockpit, Plex, Emby and more). Actions are Allow, Deny, Reject (refuse at once) and Limit (allow, but block an address after 6 connections in 30 seconds), and a rule can log new connections or all packets. Rules can be edited, deleted, and **enabled or disabled**: a disabled rule is kept but not applied. **Delete selected** deletes several at once: tick their boxes (or the one in the heading for every rule shown), and they go in one change with one 60-second undo. Other ufw rules have their own boxes and **Delete selected** too.
+- **Default rules** are shown below them, as in Azure: loopback, replies to allowed connections, ICMP, and rule 65500, the default for everything else (DenyAllInBound and AllowAllOutBound unless changed under Settings).
+- Each security rule becomes one or more ufw rules labelled `nsg:NAME`, applied in priority order. ufw rules made elsewhere are kept and checked after them, and **Import as security rules** turns them into security rules keeping their action, logging and order (application profiles become their ports); routed (forwarding) rules stay as ufw rules, where they can be **edited** as their ufw command (checked with `ufw --dry-run`, then the old rule is replaced in the same place, or put back if ufw refuses) or deleted; the routed rules Network's Port forwarding adds (labelled `cockpit-network:NAME`) are managed there and not listed. A change only redoes the ufw rules from the first one that differs, so edits are quick even with many rules, and if ufw refuses a rule, the previous rules are put back. The rules are kept in `/etc/cockpit-security/firewall.json`.
+- **Lockout protection**: turning the firewall on offers to add rules that keep Cockpit's port and SSH reachable, and any change that would leave no inbound rule allowing Cockpit's port asks for confirmation first.
+- **Export** downloads the rules and default settings as JSON. **Import** reads such a file from any server, or Azure NSG rules (`az network nsg rule list -o json`, an NSG's JSON or an ARM template), shows a preview, and adds to or replaces the rules. Azure's `Internet` and `*` become Any, `VirtualNetwork` becomes the local network tag, and rules ufw can't express (ICMP, Azure-only service tags, application security groups) are listed and left out.
+- **Open ports on this server** lists the programs accepting connections and whether the firewall lets them in, with **Add inbound rule** for each. **Recently blocked** shows the last blocked connections from the kernel log. **Settings** sets the default inbound, outbound and routed policies and the logging level. Docker publishes container ports around ufw, so its rules don't cover them.
+- Every change is recorded in Security's **Logs**, and blocked connections appear in the Overview's activity. Removing Security leaves ufw and its rules as they are.
+- **Moved from Network.** The firewall used to be managed in Network. The first time Security 0.3.0 runs, it copies Network's rules and settings (`/etc/cockpit-network/firewall.json` and `firewall-options.json`, or Settings' older copy) into `/etc/cockpit-security/`, renames Network's copies to `*.moved-to-security`, and records the move in Logs. The ufw rules themselves are not touched. It never overwrites rules Security already has. Network 1.8.0 and later show the firewall read-only, with **Manage in Security**.
 
 ### Logs
 
@@ -50,15 +65,15 @@ Every change made in Security with who made it, failed sign-ins over SSH and to 
 
 ### Settings
 
-Where Security keeps its records, and links to Network's Firewall page and to Updates' Automatic Updates page.
+Where Security keeps its records and firewall rules, and a link to Updates' Automatic Updates page.
 
 ## How it works
 
-Security opens only with Cockpit's administrative access: in limited access it shows a lock screen and reads nothing. It is installed into your own account, so other accounts don't see it. The checks and controls run a small root helper, `/usr/local/sbin/cockpit-security-runner`, through Cockpit's administrative access. It accepts only the names of its own controls, never runs a shell, writes only the files listed above, and records every change with who made it in `/var/log/cockpit-security`. Removing Security leaves the controls you applied in place: undo them first on the Controls page if you want them gone.
+Security opens only with Cockpit's administrative access: in limited access it shows a lock screen and reads nothing. It is installed into your own account, so other accounts don't see it. The checks and controls run a small root helper, `/usr/local/sbin/cockpit-security-runner`, through Cockpit's administrative access. It accepts only the names of its own controls and checked firewall rules, never runs a shell, writes only the files listed above and ufw's rules, and records every change with who made it in `/var/log/cockpit-security`. Removing Security leaves the controls you applied in place: undo them first on the Controls page if you want them gone.
 
 ## Planned
 
-- **Emergency lockdown**: close everything except Tailscale and Cockpit in one step, through Network's firewall and its 60-second undo.
+- **Emergency lockdown**: close everything except Tailscale and Cockpit in one step, through the firewall and its 60-second undo.
 - An **Audit** report against a published benchmark such as the CIS Ubuntu Benchmark, exportable.
 
 ## Install
@@ -73,7 +88,7 @@ It uses the installer shared by all the plugins, asks for `sudo`, and installs t
 
 ## Tests
 
-`python3 tests/runner.test.py` checks each check against sample settings (SSH, firewall, accounts, kernel in a container and on a machine, listening ports and fail2ban's log), and the controls in a temporary folder: SSH keep, undo and refusal when another setting wins, the key check, kernel and fail2ban apply and undo, and refused requests. `python3 tests/logs.test.py` checks log retention. `python3 tests/ui/ui.test.py` opens every page in headless Chrome against sample data: nothing changes until asked, Fix and Lock down send exactly the chosen controls, the SSH countdown runs and Keep sends keep, and Undo asks first (needs `pip install playwright` and Google Chrome; `UI_SHOTS=folder` saves screenshots). The release workflow runs all three.
+`python3 tests/runner.test.py` checks each check against sample settings (SSH, firewall, accounts, kernel in a container and on a machine, listening ports and fail2ban's log), and the controls in a temporary folder: SSH keep, undo and refusal when another setting wins, the key check, kernel and fail2ban apply and undo, and refused requests. `python3 tests/logs.test.py` checks log retention. `python3 tests/firewall.test.py` checks the firewall: rule parsing and expansion into ufw commands, the lockout check, editing other ufw rules, apply with a 60-second undo, match counts, Delete selected, and moving the rules from Network. `python3 tests/ui/ui.test.py` opens every page in headless Chrome against sample data: nothing changes until asked, Fix and Lock down send exactly the chosen controls, the SSH countdown runs and Keep sends keep, and Undo asks first, and the Firewall page edits, deletes several rules at once and offers Keep or Undo (needs `pip install playwright` and Google Chrome; `UI_SHOTS=folder` saves screenshots). The release workflow runs all four.
 
 ## Releases
 

@@ -3,7 +3,7 @@
 "use strict";
 
 const SEC = (() => {
-    const PLUGIN_VERSION = "0.2.0";
+    const PLUGIN_VERSION = "0.3.0";
     const REPO = "rzv1dk/cockpit-security";
     const RUNNER = "/usr/local/sbin/cockpit-security-runner";
 
@@ -32,6 +32,16 @@ const SEC = (() => {
         undo: id => call(["undo"], { id }),
         sshKeep: () => call(["ssh-keep"]),
         sshRevert: () => call(["ssh-revert"]),
+        // The firewall (moved here from Network): the same commands, answered by this plugin's helper.
+        firewall: () => call(["firewall"]),
+        firewallRules: request => call(["firewall-rules"], request),
+        firewallEnable: request => call(["firewall-enable"], request),
+        firewallSettings: request => call(["firewall-settings"], request),
+        firewallDisable: () => call(["firewall-disable"]),
+        firewallInstall: () => call(["firewall-install"]),
+        firewallConfirm: () => call(["firewall-confirm"]),
+        firewallRevert: () => call(["firewall-revert"]),
+        firewallCountersReset: () => call(["firewall-counters-reset"]),
         logs: hours => { if (![1, 6, 24, 168, 720].includes(hours)) throw new Error("Invalid log filter."); return call(["logs", String(hours)]) },
         log: id => { if (!/^\d{8}T\d{6}Z-[0-9a-f]{8}$/.test(id || "")) throw new Error("Invalid log ID."); return call(["log", id]) },
     };
