@@ -43,7 +43,7 @@
             replace(path) { this.go(path) },
             options: {},
         },
-        jump() {},
+        jump(path) { window.jumped = path },
         hidden: false,
         transport: { wait(fn) { fn() }, host: "localhost", csrf_token: "test", uri: p => `/cockpit/${p}` },
         addEventListener(name, fn) { (listeners[name] = listeners[name] || []).push(fn) },

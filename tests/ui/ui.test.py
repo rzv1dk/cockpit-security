@@ -47,7 +47,7 @@ window.checkReply = window.checkReply || {at: NOW, timezone: "Etc/UTC",
     {...c("ssh-passwords", "SSH", "Password sign-in", "fail", "SSH accepts passwords, which can be guessed.", "Set PasswordAuthentication no once your SSH key works."), control: "ssh-keys-only"},
     c("ssh-root", "SSH", "root sign-in", "pass", "root can sign in over SSH with a key only."),
     {...c("firewall", "Firewall", "Firewall", "fail", "The firewall is off.", "Turn on the firewall in Network > Firewall."), control: "network:firewall"},
-    c("auto-updates", "Updates", "Automatic security updates", "pass", "Security updates install automatically."),
+    {...c("auto-updates", "Updates", "Automatic security updates", "warn", "unattended-upgrades isn't installed.", "Turn on automatic security updates in Updates > Automatic Updates."), control: "updates:security"},
     c("reboot", "Updates", "Restart needed", "warn", "A restart is needed to finish installing updates (linux-libc-dev).", "Restart this server when convenient."),
     {...c("fail2ban", "Sign-in protection", "Repeated failed sign-ins", "warn", "Nothing blocks addresses that keep failing to sign in.", "Install fail2ban."), control: "fail2ban"},
     c("uid0", "Accounts", "Extra administrator accounts", "pass", "Only root has user ID 0."),
@@ -62,7 +62,6 @@ const ctl = (id, title, area, state, extra = {}) => ({id, title, area, state, de
 window.controlsReply = window.controlsReply || {pending: null, keys: ["alice"], environment: {container: true, virt: "lxc"}, controls: [
     ctl("ssh-defaults", "SSH: safe defaults", "SSH", "on", {managed: true, canUndo: true}),
     ctl("ssh-keys-only", "SSH: keys only", "SSH", "off", {recommended: false, warning: "Accounts with a key: alice."}),
-    ctl("auto-updates", "Automatic security updates", "Updates", "on"),
     ctl("fail2ban", "Block repeated failed sign-ins", "Sign-in protection", "off"),
     ctl("kernel", "Kernel protections", "Kernel", "n/a", {available: false, reason: "This is a container: set these on the machine it runs on."}),
     ctl("auditd", "System auditing", "Kernel", "n/a", {available: false, reason: "This is a container.", recommended: false}),
@@ -150,12 +149,12 @@ with tempfile.TemporaryDirectory() as folder:
         assert page.locator(".check-table tr.area-row").count() == 7
         assert page.locator(".check-table .badge:has-text('Host')").count() == 4
         assert page.locator(".check-table .advice:has-text('PasswordAuthentication no')").count() == 1
-        assert page.locator(".check-table .advice").count() == 4, "advice only where something needs fixing"
+        assert page.locator(".check-table .advice").count() == 5, "advice only where something needs fixing"
         page.click(".ck-tile:has-text('Firewall')")
         page.wait_for_function("document.querySelectorAll('.check-table tr.area-row').length === 1")
         assert page.locator(".check-table tr.area-row").inner_text().strip() == "Firewall"
         page.select_option("select[aria-label='Show checks']", "attention")
-        page.wait_for_function("document.querySelectorAll('.check-table tbody tr:not(.area-row)').length === 4")
+        page.wait_for_function("document.querySelectorAll('.check-table tbody tr:not(.area-row)').length === 5")
         before = len([c for c in helper_calls(page) if c["argv"][1] == "checks"])
         page.click("button:has-text('Check again')")
         page.wait_for_function(f"window.ranCommands.filter(c => c.argv[1] === 'checks').length > {before}", timeout=5000)
@@ -166,6 +165,8 @@ with tempfile.TemporaryDirectory() as folder:
         page.goto(f"{base}?n=13#/overview")
         page.wait_for_selector(".check-table .fix", timeout=10000)
         assert page.locator(".check-table button:has-text('Open Network > Firewall')").count() == 1
+        page.click(".check-table button:has-text('Open Updates > Automatic Updates')")
+        page.wait_for_function("window.jumped === '/cockpit-updates/schedule'", timeout=5000)
         page.click(".check-table button:has-text('Fix: Block repeated failed sign-ins')")
         page.wait_for_selector(".modal .lock-item", timeout=5000)
         assert page.locator(".modal .lock-item").count() == 1 and page.locator(".modal .lock-item:has-text('change for fail2ban')").count() == 1
@@ -194,7 +195,7 @@ with tempfile.TemporaryDirectory() as folder:
         # Controls: apply, undo, and why a control can't be applied here.
         page.goto(f"{base}?n=14#/controls")
         page.wait_for_selector(".control-table", timeout=10000)
-        assert page.locator(".control-table tbody tr").count() == 7
+        assert page.locator(".control-table tbody tr").count() == 6
         assert page.locator(".control-table :text('This is a container: set these on the machine it runs on.')").count() == 1
         assert page.locator(".control-table button:has-text('Undo')").count() == 1
         page.click(".control-table button:has-text('Undo')")

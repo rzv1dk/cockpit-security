@@ -52,6 +52,7 @@ function checksTable(list) {
 /* The button under a check that needs fixing: Security's own control, or the page that manages it. */
 function fixButton(c) {
     if (c.control === "network:firewall") return h("div", { class: "fix" }, button("Open Network > Firewall", () => cockpit.jump("/cockpit-network/firewall")));
+    if (c.control === "updates:security") return h("div", { class: "fix" }, button("Open Updates > Automatic Updates", () => cockpit.jump("/cockpit-updates/schedule")));
     if (c.control === "system:restart") return h("div", { class: "fix" }, button("Open Cockpit's Overview to restart", () => cockpit.jump("/system")));
     const control = S.controls?.controls.find(x => x.id === c.control);
     if (!control) return null;
@@ -175,7 +176,7 @@ function openLockdown(preselect) {
 
 async function undoControl(c) {
     const yes = await Kit.confirm({ title: `Undo ${c.title}`, confirmLabel: "Undo", danger: true,
-        message: `Put this back as it was before Security changed it? ${c.id === "fail2ban" ? "fail2ban is stopped and its jail file removed (the package stays installed)." : c.id === "auto-updates" ? "The automatic updates settings file goes back to what it was (the package stays installed)." : c.id === "auditd" ? "auditd is stopped (the package stays installed)." : ""}` });
+        message: `Put this back as it was before Security changed it? ${c.id === "fail2ban" ? "fail2ban is stopped and its jail file removed (the package stays installed)." : c.id === "auditd" ? "auditd is stopped (the package stays installed)." : ""}` });
     if (!yes) return;
     S.busy[`undo-${c.id}`] = true; render();
     try { const r = await SEC.undo(c.id); setPending(r.pending); toast(`Undid ${c.title}.`) }
@@ -203,7 +204,7 @@ PAGES.controls = () => {
                 h("td", { class: "act" },
                     c.available && c.state !== "on" ? button("Apply…", () => openLockdown([c.id]), { kind: "primary" }) : null,
                     c.canUndo ? button(S.busy[`undo-${c.id}`] ? "Undoing…" : "Undo", () => void undoControl(c), { disabled: S.busy[`undo-${c.id}`] }) : null)))))),
-        h("p", { class: "help" }, "The firewall is changed in Network > Firewall, and restarts in Cockpit's Overview. Extra root accounts, sudo rules and AppArmor are left for you to change by hand."),
+        h("p", { class: "help" }, "The firewall is changed in Network > Firewall, automatic security updates in Updates > Automatic Updates, and restarts in Cockpit's Overview. Extra root accounts, sudo rules and AppArmor are left for you to change by hand."),
     ];
 };
 
@@ -305,8 +306,8 @@ PAGES.settings = () => {
     return [
         pageHead("Settings", "Where Security keeps its records, and the plugins that make the other changes its checks suggest."),
         panel("Works with",
-            h("p", {}, "Security applies its own controls (Controls page). The firewall stays in Network, so there's one place to change it, and installing updates stays in Updates."),
-            h("div", { class: "toolbar" }, open("Open Network > Firewall", "/cockpit-network/firewall"), open("Open Updates", "/cockpit-updates"))),
+            h("p", {}, "Security applies its own controls (Controls page). The firewall stays in Network and automatic security updates in Updates, so there's one place to change each."),
+            h("div", { class: "toolbar" }, open("Open Network > Firewall", "/cockpit-network/firewall"), open("Open Updates > Automatic Updates", "/cockpit-updates/schedule"))),
         panel("About",
             a?.error ? banner("bad", "warn", a.error) : null,
             h("div", { class: "about-grid" },

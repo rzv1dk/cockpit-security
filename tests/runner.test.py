@@ -101,7 +101,6 @@ with tempfile.TemporaryDirectory() as folder:
     m.ETC = base / "etc"
     m.SSH_PENDING = m.STATE / "ssh-pending.json"
     m.SYSCTL_FILE = base / "sysctl.d/60-cockpit-security.conf"
-    m.AUTO_UPGRADES = base / "apt.conf.d/20auto-upgrades"
     m.F2B_JAIL = base / "fail2ban/jail.d/cockpit-security.local"
     calls = []
     m.tool = lambda argv, text=None, timeout=30: (calls.append(list(argv)), subprocess.CompletedProcess(argv, 0, "", ""))[1]
@@ -178,32 +177,32 @@ with tempfile.TemporaryDirectory() as folder:
     m.kernel_undo()
     assert not m.SYSCTL_FILE.exists() and ["sysctl", "-w", "kernel.randomize_va_space=0"] in calls
 
-    # Automatic updates: the file there before (or none) comes back on undo.
+    # fail2ban: installed, its jail written and started; undo stops it and removes the jail.
     installed = []
     m.apt_install = lambda *p: installed.extend(p)
-    m.auto_updates_apply()
-    assert installed == ["unattended-upgrades"] and 'Unattended-Upgrade "1"' in m.AUTO_UPGRADES.read_text()
-    m.auto_updates_undo()
-    assert not m.AUTO_UPGRADES.exists(), "there was no file before"
-    m.AUTO_UPGRADES.write_text('APT::Periodic::Unattended-Upgrade "0";\n')
-    m.auto_updates_apply()
-    m.auto_updates_undo()
-    assert m.AUTO_UPGRADES.read_text() == 'APT::Periodic::Unattended-Upgrade "0";\n'
+    m.service_active = lambda unit: True
+    calls.clear()
+    m.fail2ban_apply()
+    assert installed == ["fail2ban"] and "backend = systemd" in m.F2B_JAIL.read_text() and ["systemctl", "restart", "fail2ban.service"] in calls
+    m.fail2ban_undo()
+    assert not m.F2B_JAIL.exists() and ["systemctl", "disable", "--now", "fail2ban.service"] in calls
+    # Automatic updates belong to Updates: the check points there.
+    assert m.CONTROL_FOR["auto-updates"] == "updates:security" and "auto-updates" not in m.CONTROL_TITLES
 
     # Apply refuses unknown and unavailable controls before changing anything.
     m.controls_state = lambda data=None: {"controls": [{"id": "kernel", "title": "Kernel protections", "available": False, "reason": "This is a container.", "changes": []},
-                                                       {"id": "auto-updates", "title": "Automatic security updates", "available": True, "reason": "", "changes": ["x"]}],
+                                                       {"id": "fail2ban", "title": "Block repeated failed sign-ins", "available": True, "reason": "", "changes": ["x"]}],
                                           "pending": None}
-    for request, text in (({"ids": []}, "at least one"), ({"ids": ["nope"]}, "Unknown control"), ({"ids": ["kernel", "auto-updates"]}, "container"),
-                          ({"ids": "auto-updates"}, "at least one")):
+    for request, text in (({"ids": []}, "at least one"), ({"ids": ["nope"]}, "Unknown control"), ({"ids": ["kernel", "fail2ban"]}, "container"),
+                          ({"ids": "fail2ban"}, "at least one")):
         try:
             m.controls_apply(request)
         except RuntimeError as e:
             assert text in str(e), (request, e)
         else:
             raise AssertionError(f"accepted {request}")
-    assert m.controls_apply({"ids": ["auto-updates"]})["results"] == [{"id": "auto-updates", "ok": True}]
-    for request in ({"id": "lock-empty"}, {"id": "nope"}):
+    assert m.controls_apply({"ids": ["fail2ban"]})["results"] == [{"id": "fail2ban", "ok": True}]
+    for request in ({"id": "lock-empty"}, {"id": "nope"}, {"id": "auto-updates"}):
         try:
             m.controls_undo(request)
         except RuntimeError:
@@ -211,7 +210,7 @@ with tempfile.TemporaryDirectory() as folder:
         else:
             raise AssertionError(f"undid {request}")
     records = [json.loads(p.read_text())["action"] for p in m.LOGS.glob("*.json")]
-    assert "Security: applied Automatic security updates" in records and "Security: SSH changes kept" in records, records
+    assert "Security: applied Block repeated failed sign-ins" in records and "Security: SSH changes kept" in records, records
 
 # Commands: anything unknown is refused; the version answers without administrative access.
 assert m.main(["version"]) == {"version": m.VERSION}
@@ -222,4 +221,4 @@ for args in (["checks", "x"], ["logs", "5"], ["log", "../etc/shadow"], ["nope"])
         pass
     else:
         raise AssertionError(f"accepted {args}")
-print("Security helper: checks (SSH, firewall, accounts, kernel, listening ports, fail2ban log), controls (SSH keep and undo, key check, kernel, automatic updates, refusals) and commands tests passed.")
+print("Security helper: checks (SSH, firewall, accounts, kernel, listening ports, fail2ban log), controls (SSH keep and undo, key check, kernel, fail2ban, refusals) and commands tests passed.")

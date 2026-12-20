@@ -298,7 +298,7 @@ def update_checks():
     out.append(check("auto-updates", area, "Automatic security updates", "pass" if enabled else "warn",
                      "Security updates install automatically." if enabled
                      else "unattended-upgrades isn't installed." if not installed else "unattended-upgrades is installed but turned off.",
-                     "Apply Automatic security updates in Security > Controls."))
+                     "Turn on automatic security updates in Updates > Automatic Updates."))
     if Path("/var/run/reboot-required").exists():
         packages = sorted(set((read("/var/run/reboot-required.pkgs") or "").split()))
         out.append(check("reboot", area, "Restart needed", "warn",
@@ -442,7 +442,6 @@ def checks():
 
 # ---------- Controls: the changes Security can make, each one undoable where that's safe ----------
 SSHD_DROPIN = Path("/etc/ssh/sshd_config.d/00-cockpit-security.conf")  # 00: sshd uses the first value it reads
-AUTO_UPGRADES = Path("/etc/apt/apt.conf.d/20auto-upgrades")
 F2B_JAIL = Path("/etc/fail2ban/jail.d/cockpit-security.local")
 SYSCTL_FILE = Path("/etc/sysctl.d/60-cockpit-security.conf")
 SSH_PENDING = STATE / "ssh-pending.json"
@@ -455,9 +454,9 @@ SSH_SETTINGS = {
 }
 SSH_ALIASES = {"without-password": "prohibit-password"}  # sshd -T reports the old name
 KERNEL_SETTINGS = [(k, v) for k, v, _ in KERNEL_MEMORY + KERNEL_NETWORK]
-# Which control fixes which check. "network:firewall" and "system:restart" are other pages' jobs.
+# Which control fixes which check. "network:firewall", "updates:security" and "system:restart" are other pages' jobs.
 CONTROL_FOR = {"ssh-root": "ssh-defaults", "ssh-empty": "ssh-defaults", "ssh-tries": "ssh-defaults",
-               "ssh-passwords": "ssh-keys-only", "ssh-keyboard": "ssh-keys-only", "auto-updates": "auto-updates",
+               "ssh-passwords": "ssh-keys-only", "ssh-keyboard": "ssh-keys-only", "auto-updates": "updates:security",
                "fail2ban": "fail2ban", "kernel-memory": "kernel", "kernel-network": "kernel", "auditd": "auditd",
                "empty-passwords": "lock-empty", "firewall": "network:firewall", "firewall-incoming": "network:firewall",
                "reboot": "system:restart"}
@@ -661,25 +660,6 @@ def kernel_undo():
     (STATE / "kernel-previous.json").unlink(missing_ok=True)
 
 
-def auto_updates_apply():
-    backup = STATE / "20auto-upgrades.previous"
-    if not backup.exists():  # saved before installing, which can write its own file
-        ensure()
-        write_json(backup, {"text": read(AUTO_UPGRADES)})
-    apt_install("unattended-upgrades")
-    write_text(AUTO_UPGRADES, MANAGED + '\nAPT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgrade "1";\n')
-
-
-def auto_updates_undo():
-    backup = STATE / "20auto-upgrades.previous"
-    previous = read_json(backup, {}).get("text")
-    if previous is None:
-        AUTO_UPGRADES.unlink(missing_ok=True)
-    else:
-        write_text(AUTO_UPGRADES, previous)
-    backup.unlink(missing_ok=True)
-
-
 def fail2ban_apply():
     apt_install("fail2ban")
     # The journal works in containers without a syslog daemon; the sshd jail is the one that matters here.
@@ -718,7 +698,7 @@ def lock_empty():
     return names
 
 
-CONTROL_TITLES = {"ssh-defaults": "SSH: safe defaults", "ssh-keys-only": "SSH: keys only", "auto-updates": "Automatic security updates",
+CONTROL_TITLES = {"ssh-defaults": "SSH: safe defaults", "ssh-keys-only": "SSH: keys only",
                   "fail2ban": "Block repeated failed sign-ins", "kernel": "Kernel protections", "auditd": "System auditing",
                   "lock-empty": "Lock accounts with no password"}
 
@@ -756,8 +736,6 @@ def controls_state(data=None):
                 no_ssh or ("" if keys else "No account has an SSH key (~/.ssh/authorized_keys), so this would lock everyone out of SSH. Add a key first."),
                 f"Accounts with a key: {', '.join(keys) or 'none'}. Anyone else loses SSH access. You have {SSH_KEEP_SECONDS // 60} minutes to check a new SSH sign-in and keep the change.",
                 recommended=False),
-        control("auto-updates", "Updates", "Security updates download and install by themselves every day.",
-                ["Installs unattended-upgrades if needed", f"Writes {AUTO_UPGRADES}"], ("auto-updates",), (STATE / "20auto-upgrades.previous").exists()),
         control("fail2ban", "Sign-in protection", "Addresses that keep failing to sign in over SSH are blocked for a while.",
                 ["Installs fail2ban if needed", f"Writes {F2B_JAIL} (the sshd jail, reading the journal)", "Starts fail2ban"],
                 ("fail2ban",), F2B_JAIL.exists(), "" if ssh is not None or package_installed("fail2ban") else "No SSH server is installed, so there's nothing for it to protect."),
@@ -775,8 +753,8 @@ def controls_state(data=None):
     return {"controls": out, "pending": ssh_pending(), "keys": keys, "environment": data["environment"]}
 
 
-APPLY = {"auto-updates": auto_updates_apply, "fail2ban": fail2ban_apply, "kernel": kernel_apply, "auditd": auditd_apply}
-UNDO = {"auto-updates": auto_updates_undo, "fail2ban": fail2ban_undo, "kernel": kernel_undo, "auditd": auditd_undo}
+APPLY = {"fail2ban": fail2ban_apply, "kernel": kernel_apply, "auditd": auditd_apply}
+UNDO = {"fail2ban": fail2ban_undo, "kernel": kernel_undo, "auditd": auditd_undo}
 
 
 def controls_apply(request):

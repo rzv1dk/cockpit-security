@@ -33,7 +33,6 @@ Under each check that needs attention, **Fix** opens the control that fixes it, 
 | --- | --- | --- |
 | SSH: safe defaults | root signs in with a key only, accounts with no password can't sign in, 4 attempts per connection (`/etc/ssh/sshd_config.d/00-cockpit-security.conf`) | Yes |
 | SSH: keys only (Strict) | SSH accepts keys only, never passwords; refused while no account has an SSH key. Cockpit's own sign-in isn't affected | Yes |
-| Automatic security updates | installs unattended-upgrades and turns it on (`/etc/apt/apt.conf.d/20auto-upgrades`) | Yes: the file goes back to what it was |
 | Block repeated failed sign-ins | installs fail2ban with the sshd jail reading the journal (`/etc/fail2ban/jail.d/cockpit-security.local`) | Yes: stopped, jail removed |
 | Kernel protections | the memory and network settings the Overview checks (`/etc/sysctl.d/60-cockpit-security.conf`), applied at once | Yes: the old values come back |
 | System auditing (Strict) | installs and starts auditd | Yes: stopped |
@@ -41,7 +40,9 @@ Under each check that needs attention, **Fix** opens the control that fixes it, 
 
 **SSH changes can't lock you out.** The settings are checked with `sshd -t` and read back with `sshd -T` (if another setting takes priority, the change is undone at once and says which). Then a banner counts down two minutes: open a new SSH session, check you can still sign in, and click **Keep changes**. If you don't, a systemd timer puts the old settings back. Undoing a control (loosening) needs no countdown.
 
-**Containers.** Kernel protections and auditing can't be applied in a container; set them on the machine it runs on. The firewall is changed in Network, and restarts in Cockpit's Overview. Extra root accounts, sudo rules and AppArmor are left to change by hand.
+**Containers.** Kernel protections and auditing can't be applied in a container; set them on the machine it runs on.
+
+**Other plugins' settings.** The firewall is changed in Network, automatic security updates in Updates > Automatic Updates (version 0.16.5 or later), and restarts in Cockpit's Overview; the checks' Fix buttons open those pages. Extra root accounts, sudo rules and AppArmor are left to change by hand.
 
 ### Logs
 
@@ -49,7 +50,7 @@ Every change made in Security with who made it, failed sign-ins over SSH and to 
 
 ### Settings
 
-Where Security keeps its records, and links to Network's Firewall page and to Updates.
+Where Security keeps its records, and links to Network's Firewall page and to Updates' Automatic Updates page.
 
 ## How it works
 
@@ -72,7 +73,7 @@ It uses the installer shared by all the plugins, asks for `sudo`, and installs t
 
 ## Tests
 
-`python3 tests/runner.test.py` checks each check against sample settings (SSH, firewall, accounts, kernel in a container and on a machine, listening ports and fail2ban's log), and the controls in a temporary folder: SSH keep, undo and refusal when another setting wins, the key check, kernel and automatic updates apply and undo, and refused requests. `python3 tests/logs.test.py` checks log retention. `python3 tests/ui/ui.test.py` opens every page in headless Chrome against sample data: nothing changes until asked, Fix and Lock down send exactly the chosen controls, the SSH countdown runs and Keep sends keep, and Undo asks first (needs `pip install playwright` and Google Chrome; `UI_SHOTS=folder` saves screenshots). The release workflow runs all three.
+`python3 tests/runner.test.py` checks each check against sample settings (SSH, firewall, accounts, kernel in a container and on a machine, listening ports and fail2ban's log), and the controls in a temporary folder: SSH keep, undo and refusal when another setting wins, the key check, kernel and fail2ban apply and undo, and refused requests. `python3 tests/logs.test.py` checks log retention. `python3 tests/ui/ui.test.py` opens every page in headless Chrome against sample data: nothing changes until asked, Fix and Lock down send exactly the chosen controls, the SSH countdown runs and Keep sends keep, and Undo asks first (needs `pip install playwright` and Google Chrome; `UI_SHOTS=folder` saves screenshots). The release workflow runs all three.
 
 ## Releases
 
