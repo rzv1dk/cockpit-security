@@ -76,3 +76,8 @@ table.grid.fw-table th.num, table.grid.fw-table td.num { text-align: right; font
 .fw-table td.sel, .fw-table th.sel, .foreign td.sel { width: 2rem; text-align: center; padding-left: 8px; padding-right: 0; }
 input.pick { margin: 0; }
 table.grid tr.picked td { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+/* Firewall: the open ports table, with each port's process and what it is for. */
+.ports-toolbar { padding: 0 0 10px; border-bottom: 0; }
+.open-ports td { vertical-align: top; }
+.open-ports td.desc { white-space: normal; min-width: 13rem; max-width: 26rem; }
+.open-ports td.act { text-align: right; white-space: nowrap; }
