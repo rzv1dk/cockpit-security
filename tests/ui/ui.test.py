@@ -75,7 +75,7 @@ const FW = {installed: true, canInstall: true, firewalld: false, active: true, c
     tags: {Tailscale: ["100.64.0.0/10"], PrivateNetworks: ["10.0.0.0/8"], LocalNetwork: ["192.0.2.0/24"]},
     rules: [rule("ssh", 100, "inbound", "allow", "22", "tcp", {kind: "any"}), rule("Limit-2222-tcp", 110, "inbound", "limit", "2222", "tcp", {kind: "any"}),
             rule("AllowTailscaleCockpit", 120, "inbound", "allow", "9090", "tcp", {kind: "tag", tag: "Tailscale"})],
-    foreign: [{spec: "route allow in on wg0 out on eth0", route: true, comment: "", fromApp: ""}], ports: [{port: 22, proto: "tcp", process: "sshd", addresses: ["all"], allowed: "anywhere"}],
+    foreign: [{spec: "route allow in on wg0 out on eth0", route: true, comment: "", fromApp: ""}], ports: [{port: 22, proto: "tcp", process: "sshd", pid: 812, count: 1, user: "root", unit: "ssh.service", command: "sshd: /usr/sbin/sshd -D", description: "SSH: remote sign-in and file copy.", onDemand: false, addresses: ["all"], allowed: "anywhere"}],
     blocked: [{at: NOW - 60, from: "203.0.113.50", to: "192.0.2.10", proto: "tcp", port: "3389", iface: "eth0"}]};
 window.stubSpawn = (argv, input, opts) => {
     window.ranCommands.push({ argv, admin: opts.superuser === "require", input });
@@ -89,6 +89,11 @@ window.stubSpawn = (argv, input, opts) => {
             {at: NOW - 900, type: "ban", level: "warning", title: "Blocked 203.0.113.9", message: "fail2ban jail sshd"}]}); }
         const req = input ? JSON.parse(input) : null;
         if (cmd === "firewall") return JSON.stringify(FW);
+        if (cmd === "firewall-ports") return JSON.stringify({at: NOW, sshPort: 22, ports: [FW.ports[0],
+            {port: 80, proto: "tcp", process: "nginx", pid: 1200, count: 3, user: "root", unit: "nginx.service", command: "nginx: master process /usr/sbin/nginx", description: "Web server (nginx).", onDemand: false, addresses: ["all"], allowed: null},
+            {port: 9090, proto: "tcp", process: "cockpit", pid: 0, count: 0, user: "root", unit: "cockpit.socket", command: "", description: "Cockpit: this web console.", onDemand: true, addresses: ["all"], allowed: "some"},
+            {port: 51820, proto: "udp", process: "", pid: 0, count: 0, user: "", unit: "", command: "", description: "Usually WireGuard.", onDemand: false, addresses: ["192.0.2.10"], allowed: null},
+            {port: 7000, proto: "tcp", process: "java", pid: 1800, count: 1, user: "pat", unit: "", command: "/usr/bin/java /srv/app/server.jar", description: "", onDemand: false, addresses: ["all"], allowed: null}]});
         if (cmd === "firewall-rules") FW.pending = {expires: NOW + 60, seconds: 60, changes: ["firewall-rules save"]};
         if (cmd === "firewall-counters-reset") { window.countersReset = true; FW.counters = {available: true, since: Math.floor(Date.now() / 1000), hits: {"inbound:ssh": {packets: 0, bytes: 0}}}; return JSON.stringify(FW.counters); }
         if (cmd === "firewall-confirm" || cmd === "firewall-revert") { (window.changes = window.changes || []).push({c: cmd, req: {}}); delete FW.pending; return JSON.stringify({kept: true}); }
@@ -259,6 +264,21 @@ with tempfile.TemporaryDirectory() as folder:
         page.click(".sidebar a[href='#/firewall']")
         page.wait_for_selector(".fw-table tr:has-text('AllowTailscaleCockpit') >> text=Tailscale", timeout=10000)
         assert page.locator(".fw-table tr:has-text('Limit-2222-tcp') >> text=\"Limit\"").count() == 1
+        # Open ports: each with its process and what it is for, and a refresh that reads only the ports again.
+        row = page.locator(".open-ports tbody tr")
+        assert row.count() == 1 and "PID 812 \u00b7 root \u00b7 ssh.service" in row.first.inner_text() and "SSH: remote sign-in" in row.first.inner_text()
+        assert row.first.locator("td").nth(2).get_attribute("title") == "sshd: /usr/sbin/sshd -D", "the program file shows on hover"
+        loads = sum(1 for c in helper_calls(page) if c["argv"][1] == "firewall")
+        page.locator(".ports-toolbar button:has-text('Refresh')").click()
+        page.wait_for_function("document.querySelectorAll('.open-ports tbody tr').length === 5", timeout=10000)
+        assert sum(1 for c in helper_calls(page) if c["argv"][1] == "firewall") == loads, "only the ports are read again"
+        assert sum(1 for c in helper_calls(page) if c["argv"][1] == "firewall-ports") == 1
+        text = [r.inner_text() for r in row.all()]
+        assert "nginx \u00d73" in text[1] and "Web server (nginx)." in text[1] and "Blocked" in text[1]
+        assert "started by systemd on demand" in text[2] and "cockpit.socket" in text[2] and "Some sources" in text[2]
+        assert "No process" in text[3] and "Usually WireGuard." in text[3] and "Not known" in text[4]
+        assert "5 open ports, checked" in page.inner_text(".ports-toolbar")
+        shots(page, "open-ports", ".open-ports")
         # Match counts per rule (0 for a rule nothing has matched; none for ufw's built-in rules), and a reset.
         assert page.locator(".fw-table tr:has-text('ssh') td.num").first.inner_text() == f"{1234:,}"
         assert page.locator(".fw-table tr:has-text('AllowTailscaleCockpit') td.num").inner_text() == "0"

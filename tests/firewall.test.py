@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Unit tests for the firewall in cockpit-security-runner (moved here from Network): rule parsing, expansion into ufw
-commands, the lockout check, editing other ufw rules, apply with rollback, match counts and Delete selected.
+commands, the lockout check, editing other ufw rules, apply with rollback, match counts, Delete selected, and the open ports with
+their process, unit and description.
 Nothing is changed on this machine."""
 import importlib.machinery
 import importlib.util
@@ -79,6 +80,101 @@ for text, message in [("", "Enter the ufw rule"), ("allow 22; reboot", "doesn't 
 m.tool = lambda argv, timeout=60: SimpleNamespace(returncode=1, stdout="ERROR: Bad port '99999'", stderr="")
 fails(lambda: m.ufw_spec_clean("allow to any port 99999"), "ufw refused it: Bad port")
 print("ufw rule editing checks passed.")
+
+# Open ports: the program behind each one, who runs it, its unit and what it is for. Nothing real is read: ss, systemctl
+# and docker answer from here, and /proc is a folder of the test's own.
+import tempfile  # noqa: E402
+proc = Path(tempfile.mkdtemp())
+
+
+def process(pid, uid, cgroup, *args):
+    (proc / str(pid)).mkdir()
+    (proc / str(pid) / "status").write_text(f"Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+    (proc / str(pid) / "cgroup").write_text(f"0::{cgroup}\n")
+    (proc / str(pid) / "cmdline").write_bytes(b"\0".join(a.encode() for a in args) + b"\0")
+
+
+process(812, 0, "/system.slice/ssh.service", "sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups")
+process(1200, 0, "/system.slice/nginx.service", "nginx: master process /usr/sbin/nginx")
+process(1201, 33, "/system.slice/nginx.service", "nginx: worker process")
+process(1500, 4242, "/system.slice/hass.service", "/usr/bin/python3", "-u", "/opt/hass/run.py", "--token", "s3cret")
+process(1600, 0, "/system.slice/docker.service", "/usr/bin/docker-proxy", "-proto", "tcp", "-host-port", "8081")
+process(1700, 1000, "/system.slice/docker-0123456789abcdef0123456789abcdef.scope", "/usr/bin/qbittorrent-nox", "--webui-port=8080")
+process(1800, 1000, "/user.slice/user-1000.slice/session-3.scope", "/usr/bin/java", "-Xmx1g", "-jar", "/srv/app/server.jar", "--key=abc")
+SS = [
+    'tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=812,fd=3))',
+    'tcp LISTEN 0 128 [::]:22 [::]:* users:(("sshd",pid=812,fd=4))',
+    'tcp LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("nginx",pid=1201,fd=6),("nginx",pid=1200,fd=6))',
+    'tcp LISTEN 0 4096 *:9090 *:* users:(("systemd",pid=1,fd=50))',
+    'tcp LISTEN 0 4096 192.0.2.10:8123 0.0.0.0:* users:(("python3",pid=1500,fd=9))',
+    'tcp LISTEN 0 4096 0.0.0.0:8081 0.0.0.0:* users:(("docker-proxy",pid=1600,fd=4))',
+    'tcp LISTEN 0 4096 0.0.0.0:6881 0.0.0.0:* users:(("docker-proxy",pid=1600,fd=5))',
+    'tcp LISTEN 0 50 *:8080 *:* users:(("qbittorrent-nox",pid=1700,fd=20))',
+    'tcp LISTEN 0 50 *:7000 *:* users:(("java",pid=1800,fd=20))',
+    'tcp LISTEN 0 64 0.0.0.0:2049 0.0.0.0:*',
+    'udp UNCONN 0 0 0.0.0.0:51820 0.0.0.0:*',
+    'udp UNCONN 0 0 0.0.0.0:40000 0.0.0.0:* users:(("mystery",pid=999999,fd=3))',
+    'tcp LISTEN 0 4096 127.0.0.1:631 0.0.0.0:* users:(("cupsd",pid=2,fd=7))']
+asked = []
+
+
+def fake_tool(argv, text=None, timeout=30):
+    asked.append(list(argv))
+    out = ""
+    if argv[0] == "ss":
+        out = "\n".join(SS)
+    elif argv[:2] == ["systemctl", "list-sockets"]:
+        out = "[::]:9090 cockpit.socket cockpit.service\n/run/dbus/system_bus_socket dbus.socket dbus.service\nkobject-uevent 1 systemd-udevd-kernel.socket systemd-udevd.service\n"
+    elif argv[:2] == ["systemctl", "show"]:
+        assert "--" in argv and all(m.UNIT_NAME.fullmatch(u) for u in argv[argv.index("--") + 1:]), argv
+        out = "Id=hass.service\nDescription=Home Assistant\n\nId=ssh.service\nDescription=OpenBSD Secure Shell server\n\nId=session-3.scope\nDescription=session-3.scope\n"
+    elif argv[0] == "docker":
+        out = "web\t0.0.0.0:8081->80/tcp, :::8081->80/tcp\ntorrents\t0.0.0.0:6881-6889->6881-6889/tcp, 6881/udp\n"
+    return m.subprocess.CompletedProcess(argv, 0, out, "")
+
+
+real, real_rules = (m.tool, m.PROC, m.has_systemd, m.shutil.which), m.added_rules
+m.tool, m.PROC, m.has_systemd, m.shutil.which = fake_tool, proc, lambda: True, lambda name: f"/usr/bin/{name}"
+ports = {(p["port"], p["proto"]): p for p in m.listening_ports()}
+assert sorted(ports) == [(22, "tcp"), (80, "tcp"), (2049, "tcp"), (6881, "tcp"), (7000, "tcp"), (8080, "tcp"), (8081, "tcp"), (8123, "tcp"),
+                         (9090, "tcp"), (40000, "udp"), (51820, "udp")], sorted(ports)
+ssh = ports[22, "tcp"]
+assert (ssh["process"], ssh["pid"], ssh["user"], ssh["unit"], ssh["count"], ssh["addresses"]) == ("sshd", 812, "root", "ssh.service", 1, ["all"]), ssh
+assert ssh["description"] == "SSH: remote sign-in and file copy." and ssh["command"].startswith("sshd: /usr/sbin/sshd")
+web = ports[80, "tcp"]
+assert (web["process"], web["count"], web["unit"]) == ("nginx", 2, "nginx.service") and web["description"] == "Web server (nginx).", web
+cockpit_row = ports[9090, "tcp"]  # systemd holds the port: the row names what it starts
+assert (cockpit_row["process"], cockpit_row["unit"], cockpit_row["onDemand"], cockpit_row["pid"]) == ("cockpit", "cockpit.socket", True, 0), cockpit_row
+assert cockpit_row["description"] == "Cockpit: this web console."
+hass = ports[8123, "tcp"]  # a script: its unit's own description, the script but none of its other arguments, an account with no name
+assert (hass["description"], hass["user"], hass["command"]) == ("Home Assistant", "4242", "/usr/bin/python3 /opt/hass/run.py"), hass
+assert "s3cret" not in json.dumps(list(ports.values())) and "abc" not in ports[7000, "tcp"]["command"], "arguments can hold passwords"
+assert ports[7000, "tcp"]["command"] == "/usr/bin/java /srv/app/server.jar" and ports[7000, "tcp"]["unit"] == "session-3.scope"
+assert ports[7000, "tcp"]["description"] == "", "nothing is made up for a program and port that aren't known"
+assert ports[8081, "tcp"]["description"] == "Docker container web, its port 80." and ports[6881, "tcp"]["description"] == "Docker container torrents, its port 6881."
+qbit = ports[8080, "tcp"]
+assert qbit["unit"] == "Docker container 0123456789ab" and qbit["description"].startswith("qBittorrent") and qbit["command"] == "/usr/bin/qbittorrent-nox"
+nfs, wireguard = ports[2049, "tcp"], ports[51820, "udp"]  # the kernel listens itself: no process, so the port number is the only clue
+assert (nfs["process"], nfs["pid"], nfs["description"]) == ("", 0, "Usually NFS file sharing.") and wireguard["description"] == "Usually WireGuard."
+gone = ports[40000, "udp"]  # the process ended meanwhile
+assert (gone["process"], gone["user"], gone["unit"], gone["description"]) == ("mystery", "", "", "")
+assert sum(1 for a in asked if a[0] == "docker") == 1 and sum(1 for a in asked if a[:2] == ["systemctl", "list-sockets"]) == 1
+# Without Docker's own tool the row still says what it is; SSH started on demand is still found as SSH.
+m.shutil.which = lambda name: None if name == "docker" else f"/usr/bin/{name}"
+assert {(p["port"]): p for p in m.listening_ports()}[8081]["description"] == "A port Docker publishes for a container."
+SS[:] = ['tcp LISTEN 0 4096 *:2222 *:* users:(("systemd",pid=1,fd=60))']
+sockets = "[::]:2222 ssh.socket ssh.service\n"
+m.tool = lambda argv, text=None, timeout=30: m.subprocess.CompletedProcess(argv, 0, "\n".join(SS) if argv[0] == "ss" else sockets if "list-sockets" in argv else "", "")
+only = m.listening_ports()
+assert (only[0]["process"], only[0]["unit"], only[0]["description"]) == ("ssh", "ssh.socket", "SSH: remote sign-in and file copy.") and m.ssh_port(only) == 2222
+# The ports-only refresh: the same rows with whether the rules let connections in.
+m.added_rules = lambda: [m.ufw_rule_parse("ufw allow 2222/tcp")]
+reply = m.firewall_ports()
+assert reply["sshPort"] == 2222 and reply["ports"][0]["allowed"] == "anywhere" and abs(reply["at"] - m.time.time()) < 5, reply
+m.added_rules = lambda: []
+assert m.firewall_ports()["ports"][0]["allowed"] is None, "default deny and no rule: blocked"
+m.tool, m.PROC, m.has_systemd, m.shutil.which = real
+m.added_rules = real_rules
 
 # Apply with rollback: a change made while the firewall is on is undone after 60 seconds unless it is kept.
 import tempfile, time as _time

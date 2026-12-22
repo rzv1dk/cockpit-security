@@ -21,7 +21,7 @@ import time
 import uuid
 from pathlib import Path
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 RUNNER = "/usr/local/sbin/cockpit-security-runner"
 ETC = Path("/etc/cockpit-security")
 STATE = Path("/var/lib/cockpit-security")
@@ -996,8 +996,163 @@ def cockpit_port():
     return int(m[1]) if m else 9090
 
 
+# --- Open ports: the program behind each one, who runs it and what it is for ---
+PROC = Path("/proc")
+# What common programs are, by the name ss shows for them (lower case; at most 15 characters, so some are cut short).
+PROGRAMS = {
+    "sshd": "SSH: remote sign-in and file copy.", "ssh": "SSH: remote sign-in and file copy.",
+    "cockpit": "Cockpit: this web console.", "cockpit-ws": "Cockpit: this web console.", "cockpit-tls": "Cockpit: this web console.",
+    "smbd": "Samba: Windows file sharing (SMB).", "nmbd": "Samba: lets Windows computers find this server by name (NetBIOS).",
+    "samba": "Samba: Active Directory domain controller.", "winbindd": "Samba: looks up domain users and groups.",
+    "wsdd": "Shows this server in Windows Network (WS-Discovery).", "wsdd2": "Shows this server in Windows Network (WS-Discovery).",
+    "avahi-daemon": "Lets devices on the local network find this server by name (mDNS).",
+    "systemd-resolve": "Name lookups for this server (systemd-resolved).",
+    "systemd-network": "Gets this server's network address (DHCP client).",
+    "dhclient": "Gets this server's network address (DHCP client).", "dhcpcd": "Gets this server's network address (DHCP client).",
+    "systemd-timesyn": "Keeps the clock right (NTP).", "chronyd": "Keeps the clock right (NTP).", "ntpd": "Keeps the clock right (NTP).",
+    "dnsmasq": "DNS and DHCP for other devices (dnsmasq).", "named": "DNS server (BIND).", "unbound": "DNS resolver (Unbound).",
+    "pihole-ftl": "Pi-hole: ad-blocking DNS.", "adguardhome": "AdGuard Home: ad-blocking DNS.",
+    "cupsd": "Printing (CUPS).",
+    "nginx": "Web server (nginx).", "apache2": "Web server (Apache).", "httpd": "Web server (Apache).", "caddy": "Web server (Caddy).",
+    "lighttpd": "Web server (lighttpd).", "haproxy": "Load balancer (HAProxy).", "traefik": "Reverse proxy (Traefik).",
+    "squid": "Web proxy (Squid).",
+    "postgres": "PostgreSQL database.", "mysqld": "MySQL or MariaDB database.", "mariadbd": "MySQL or MariaDB database.",
+    "redis-server": "Redis data store.", "mongod": "MongoDB database.", "memcached": "Memcached cache.", "influxd": "InfluxDB database.",
+    "master": "Mail server (Postfix).", "exim4": "Mail server (Exim).", "dovecot": "Mailboxes (Dovecot).",
+    "dockerd": "Docker's management service.", "tailscaled": "Tailscale: private network between your devices.",
+    "qbittorrent-nox": "qBittorrent: its web page and torrent connections.", "qbittorrent": "qBittorrent: its web page and torrent connections.",
+    "transmission-da": "Transmission: torrent downloads.",
+    "embyserver": "Emby media server.", "jellyfin": "Jellyfin media server.", "plex media serv": "Plex media server.",
+    "prowlarr": "Prowlarr: indexer manager.", "sonarr": "Sonarr: TV downloads.", "radarr": "Radarr: movie downloads.",
+    "lidarr": "Lidarr: music downloads.", "bazarr": "Bazarr: subtitle downloads.",
+    "syncthing": "Syncthing: file sync between devices.", "minidlnad": "Media sharing to TVs (DLNA).",
+    "rpcbind": "Finds NFS and other RPC services (rpcbind).", "rpc.mountd": "NFS file sharing: mount requests.",
+    "rpc.statd": "NFS file sharing: lock recovery.",
+    "netdata": "Netdata monitoring.", "grafana": "Grafana dashboards.", "grafana-server": "Grafana dashboards.",
+    "prometheus": "Prometheus monitoring.", "node_exporter": "Server metrics for Prometheus.", "zabbix_agentd": "Monitoring agent (Zabbix).",
+    "snmpd": "Monitoring (SNMP).", "mosquitto": "MQTT message broker (Mosquitto).", "cloudflared": "Cloudflare Tunnel.",
+    "openvpn": "OpenVPN.", "xrdp": "Remote desktop (RDP).", "xvnc": "Remote desktop (VNC).",
+    "vsftpd": "FTP file transfer.", "proftpd": "FTP file transfer.", "rsync": "rsync file copy service.",
+    "pveproxy": "Proxmox web console.", "spiceproxy": "Proxmox console proxy.", "ollama": "Ollama: local AI models.",
+}
+# When the program isn't known, or the kernel listens itself (NFS, WireGuard): what usually uses the port.
+USUAL_PORTS = {
+    22: "SSH", 25: "mail (SMTP)", 53: "DNS", 67: "a DHCP server", 68: "the DHCP client", 80: "a web server (HTTP)", 88: "Kerberos sign-in",
+    111: "rpcbind, for NFS", 123: "time (NTP)", 135: "Windows RPC", 137: "NetBIOS names", 138: "NetBIOS", 139: "Windows file sharing (SMB)",
+    143: "mail (IMAP)", 389: "a directory (LDAP)", 443: "a web server (HTTPS)", 445: "Windows file sharing (SMB)",
+    464: "Kerberos password changes", 546: "the DHCPv6 client", 587: "mail submission", 631: "printing (IPP)", 636: "a directory (LDAPS)",
+    873: "rsync", 993: "mail (IMAPS)", 1194: "OpenVPN", 1883: "MQTT", 1900: "device discovery (UPnP)", 2049: "NFS file sharing",
+    3128: "a web proxy", 3268: "the Active Directory global catalog", 3269: "the Active Directory global catalog", 3306: "MySQL or MariaDB",
+    3389: "remote desktop (RDP)", 3702: "Windows discovery (WS-Discovery)", 5353: "local name discovery (mDNS)",
+    5355: "local name lookups (LLMNR)", 5432: "PostgreSQL", 5900: "remote desktop (VNC)", 6379: "Redis", 8006: "the Proxmox web console",
+    8096: "Emby or Jellyfin", 8920: "Emby or Jellyfin (HTTPS)", 9090: "Cockpit", 32400: "Plex", 41641: "Tailscale", 51820: "WireGuard",
+}
+SCRIPT_RUNNERS = re.compile(r"(python|node|nodejs|ruby|perl|php|bash|sh|dotnet|mono)[\d.]*")
+UNIT_NAME = re.compile(r"[A-Za-z0-9@_.:\\-]{1,120}\.(service|scope|socket)")
+
+
+def process_details(pid):
+    """Who runs a process, its systemd unit and its program file, as far as /proc tells."""
+    folder, details = PROC / str(pid), {"user": "", "unit": "", "command": ""}
+    try:
+        uid = int(re.search(r"^Uid:\s+(\d+)", (folder / "status").read_text(), re.M)[1])
+        try:
+            details["user"] = pwd.getpwuid(uid).pw_name
+        except KeyError:
+            details["user"] = str(uid)
+    except (OSError, TypeError, ValueError):
+        pass
+    units = [u for u in re.findall(r"/([^/\n]+)(?=/|$)", read(folder / "cgroup", ""), re.M) if UNIT_NAME.fullmatch(u)]
+    if units:
+        container = re.fullmatch(r"docker-([0-9a-f]{12})[0-9a-f]*\.scope", units[-1])
+        details["unit"] = f"Docker container {container[1]}" if container else units[-1]
+    try:
+        args = [a for a in (folder / "cmdline").read_bytes().decode("utf-8", "replace").split("\0") if a]
+    except OSError:
+        args = []
+    if args:
+        # A script matters more than what runs it. Other arguments can hold passwords, so they are left out.
+        runner = Path(args[0]).name
+        script = ""
+        if runner == "java" and "-jar" in args[:-1]:
+            script = args[args.index("-jar") + 1]
+        elif SCRIPT_RUNNERS.fullmatch(runner):
+            script = next((a for a in args[1:] if not a.startswith("-")), "")
+        details["command"] = re.sub(r"[\x00-\x1f\x7f]", " ", f"{args[0]} {script}".strip())[:200]
+    return details
+
+
+def socket_units():
+    """{port: (socket unit, the service it starts)} for ports systemd holds until someone connects."""
+    found = {}
+    listing = tool(["systemctl", "list-sockets", "--all", "--no-legend", "--no-pager"], timeout=15).stdout if has_systemd() else ""
+    for line in listing.splitlines():
+        match = re.match(r"\s*\S*:(\d+)\s+(\S+\.socket)(?:\s+(\S+))?\s*$", line)
+        if match and UNIT_NAME.fullmatch(match[2]):
+            found.setdefault(int(match[1]), (match[2], match[3] or ""))
+    return found
+
+
+def unit_descriptions(units):
+    """{unit: its own description} from systemd, for units that have one."""
+    units = sorted(u for u in set(units) if UNIT_NAME.fullmatch(u))
+    if not units or not has_systemd():
+        return {}
+    found = {}
+    for block in tool(["systemctl", "show", "-p", "Id,Description", "--", *units], timeout=15).stdout.split("\n\n"):
+        fields = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        if fields.get("Id") and fields.get("Description") and fields["Description"] != fields["Id"]:
+            found[fields["Id"]] = fields["Description"][:160]
+    return found
+
+
+def docker_published():
+    """{(port here, protocol): (container, the container's own port)} for ports Docker publishes."""
+    found = {}
+    listing = tool(["docker", "ps", "--format", "{{.Names}}\t{{.Ports}}"], timeout=10).stdout if shutil.which("docker") else ""
+    for line in listing.splitlines():
+        name, _, ports = line.partition("\t")
+        for first, last, inner, proto in re.findall(r":(\d+)(?:-(\d+))?->(\d+)(?:-\d+)?/(tcp|udp)", ports):
+            for offset in range(min(int(last or first) - int(first), 1000) + 1):
+                found.setdefault((int(first) + offset, proto), (re.sub(r"[\x00-\x1f\x7f]", " ", name)[:80], int(inner) + offset))
+    return found
+
+
+def describe_ports(ports):
+    """Fill in each open port's program, account, unit and a plain description of what it is for."""
+    sockets = containers = None
+    for entry in ports:
+        owners = entry.pop("owners")
+        programs = [o for o in owners if o[1] != 1] or owners
+        name, pid = programs[0] if programs else ("", 0)
+        entry.update(process=name, pid=pid, count=len({p for _, p in programs}), user="", unit="", command="", description="", onDemand=False)
+        if pid == 1:  # systemd holds the port and starts the program when someone connects
+            sockets = socket_units() if sockets is None else sockets
+            unit, service = sockets.get(entry["port"], ("", ""))
+            if unit:
+                entry.update(process=(service or unit).rsplit(".", 1)[0].split("@")[0], unit=unit, onDemand=True, pid=0, count=0, user="root")
+                continue
+        if pid:
+            entry.update(process_details(pid))
+    units = unit_descriptions(e["unit"] for e in ports)
+    for entry in ports:
+        name = entry["process"].lower()
+        usual = USUAL_PORTS.get(entry["port"])
+        if name == "docker-proxy":
+            containers = docker_published() if containers is None else containers
+            container = containers.get((entry["port"], entry["proto"]))
+            entry["description"] = f"Docker container {container[0]}, its port {container[1]}." if container else "A port Docker publishes for a container."
+        elif name in PROGRAMS:
+            entry["description"] = PROGRAMS[name]
+        elif entry["unit"] in units:
+            entry["description"] = units[entry["unit"]]
+        elif usual:
+            entry["description"] = f"Usually {usual}."
+    return ports
+
+
 def listening_ports():
-    """Ports that programs here accept connections on from other machines."""
+    """Ports that programs here accept connections on from other machines, each with its program and what it is for."""
     done = tool(["ss", "-H", "-ltunp"], timeout=20)
     ports = {}
     for line in done.stdout.splitlines():
@@ -1009,12 +1164,15 @@ def listening_ports():
         address = address.strip("[]").split("%")[0]
         if not port.isdigit() or address.startswith("127.") or address == "::1":
             continue
-        process = (re.search(r'\(\("([^"]+)"', line) or [None, ""])[1]
         key = (int(port), "tcp" if proto.startswith("tcp") else "udp")
-        entry = ports.setdefault(key, {"port": key[0], "proto": key[1], "process": process, "addresses": []})
+        entry = ports.setdefault(key, {"port": key[0], "proto": key[1], "process": "", "owners": [], "addresses": []})
+        for name, pid in re.findall(r'\("([^"]*)",pid=(\d+)', line):
+            if (name, int(pid)) not in entry["owners"]:
+                entry["owners"].append((name, int(pid)))
+        address = address if address not in ("*", "0.0.0.0", "::") else "all"
         if address not in entry["addresses"]:
-            entry["addresses"].append(address if address not in ("*", "0.0.0.0", "::") else "all")
-    return sorted(ports.values(), key=lambda p: (p["port"], p["proto"]))
+            entry["addresses"].append(address)
+    return describe_ports(sorted(ports.values(), key=lambda p: (p["port"], p["proto"])))
 
 
 def port_allowed(rules, port, proto):
@@ -1050,6 +1208,38 @@ def firewall_blocked(limit=40):
     return blocked[-limit:][::-1]
 
 
+def added_rules():
+    """Every rule ufw has, in order, as read back from it."""
+    rules = []
+    for index, line in enumerate(l for l in tool(["ufw", "show", "added"], timeout=30).stdout.splitlines() if l.startswith("ufw ")):
+        rule = ufw_rule_parse(line)
+        if rule:
+            rule["position"] = index + 1
+            rule["family"] = rule_family(rule)
+            rule["appPorts"] = app_ports(rule["app"]) if rule["app"] else []
+            rules.append(rule)
+    return rules
+
+
+def open_ports(rules, defaults):
+    """The open ports, each with whether the firewall's rules let connections in."""
+    ports = listening_ports()
+    for port in ports:
+        port["allowed"] = port_allowed(rules, port["port"], port["proto"]) or ("anywhere" if defaults["incoming"] == "allow" else None)
+    return ports
+
+
+def ssh_port(ports):
+    return next((p["port"] for p in ports if p["process"] in ("sshd", "ssh")), 22)
+
+
+def firewall_ports():
+    """Only the open ports, read again: quicker than the whole firewall."""
+    installed = bool(shutil.which("ufw"))
+    ports = open_ports(added_rules() if installed else [], ufw_defaults() if installed else {"incoming": "allow"})
+    return {"ports": ports, "sshPort": ssh_port(ports), "at": int(time.time())}
+
+
 def firewall_status():
     installed = bool(shutil.which("ufw"))
     result = {"installed": installed, "canInstall": bool(shutil.which("apt-get")), "timezone": server_timezone(),
@@ -1059,25 +1249,15 @@ def firewall_status():
         return result
     verbose = tool(["ufw", "status", "verbose"], timeout=30).stdout
     active = bool(re.search(r"^Status: active", verbose, re.M))
-    rules = []
-    for index, line in enumerate(l for l in tool(["ufw", "show", "added"], timeout=30).stdout.splitlines() if l.startswith("ufw ")):
-        rule = ufw_rule_parse(line)
-        if rule:
-            rule["position"] = index + 1
-            rule["family"] = rule_family(rule)
-            rule["appPorts"] = app_ports(rule["app"]) if rule["app"] else []
-            rules.append(rule)
-    ports = listening_ports()
-    ssh = next((p["port"] for p in ports if p["process"] in ("sshd", "ssh")), 22)
+    rules = added_rules()
+    defaults = ufw_defaults()
+    ports = open_ports(rules, defaults)
+    ssh = ssh_port(ports)
     for rule in rules:
         rule["keepsAccess"] = rule["action"] in ("allow", "limit") and rule["direction"] == "in" and not rule["route"] and (
             port_allowed([rule], result["cockpitPort"], "tcp") is not None or port_allowed([rule], ssh, "tcp") is not None)
     apps = [a.strip() for a in tool(["ufw", "app", "list"], timeout=20).stdout.splitlines()[1:] if a.strip()]
-    defaults = ufw_defaults()
     nsg = nsg_data()["rules"]
-    for port in ports:
-        port["allowed"] = port_allowed(rules, port["port"], port["proto"]) or (
-            "anywhere" if defaults["incoming"] == "allow" else None)
     result.update(active=active, ufwRules=rules, foreign=[r for r in rules if not r["comment"].startswith((NSG_TAG, FWD_ROUTE_TAG))],
                   rules=sorted(nsg, key=lambda r: (r["direction"], r["priority"])), defaults=defaults,
                   apps=[a for a in apps if APP_RE.fullmatch(a)], ports=ports, sshPort=ssh, blocked=firewall_blocked(),
@@ -2017,7 +2197,7 @@ def main(args):
         raise RuntimeError("This needs administrative access.")
     commands = {"checks": checks, "about": about, "migrate": migrate, "logs-info": logs_info, "logs-clear": logs_clear,
                 "controls": controls_state, "ssh-keep": ssh_keep, "ssh-revert": ssh_revert,
-                "firewall": firewall_status, "firewall-disable": firewall_disable, "firewall-install": firewall_install,
+                "firewall": firewall_status, "firewall-ports": firewall_ports, "firewall-disable": firewall_disable, "firewall-install": firewall_install,
                 "firewall-confirm": firewall_confirm, "firewall-revert": firewall_revert, "firewall-counters-reset": counters_reset}
     with_request = {"apply": controls_apply, "undo": controls_undo,
                     "firewall-rules": lambda r: with_rollback("firewall-rules " + str(r.get("op", "")), lambda: nsg_change(r)),

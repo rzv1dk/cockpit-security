@@ -3,7 +3,7 @@
 "use strict";
 
 const SEC = (() => {
-    const PLUGIN_VERSION = "0.3.1";
+    const PLUGIN_VERSION = "0.3.2";
     const REPO = "rzv1dk/cockpit-security";
     const RUNNER = "/usr/local/sbin/cockpit-security-runner";
 
@@ -34,6 +34,7 @@ const SEC = (() => {
         sshRevert: () => call(["ssh-revert"]),
         // The firewall (moved here from Network): the same commands, answered by this plugin's helper.
         firewall: () => call(["firewall"]),
+        firewallPorts: () => call(["firewall-ports"]),
         firewallRules: request => call(["firewall-rules"], request),
         firewallEnable: request => call(["firewall-enable"], request),
         firewallSettings: request => call(["firewall-settings"], request),

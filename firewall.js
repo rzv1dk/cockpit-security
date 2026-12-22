@@ -8,9 +8,46 @@ const state = S;  // the firewall code (from Network) calls the page state "stat
 async function loadFirewall() {
     if (state.fwBusy) return;
     state.fwBusy = true; render();
-    try { state.fw = await SEC.firewall(); state.fwError = ""; state.fwLoadedAt = Date.now(); fwCountdown() }
+    try { state.fw = await SEC.firewall(); state.fwError = ""; state.fwLoadedAt = state.fwPortsAt = Date.now(); fwCountdown() }
     catch (e) { state.fwError = e.message }
     finally { state.fwBusy = false; render() }
+}
+/* Only the open ports, read again: quicker than loading the whole firewall. */
+async function loadPorts() {
+    if (state.fwPortsBusy || !state.fw) return;
+    state.fwPortsBusy = true; render();
+    try {
+        const reply = await SEC.firewallPorts();
+        Object.assign(state.fw, { ports: reply.ports, sshPort: reply.sshPort });
+        state.fwPortsAt = Date.now();
+    } catch (e) { toast(e.message, true) }
+    finally { state.fwPortsBusy = false; render() }
+}
+/* Open ports: the program behind each one, who runs it, what it is for and whether the firewall lets connections in. */
+function fwPortsPanel(fw) {
+    const program = p => {
+        const facts = [p.onDemand ? "started by systemd on demand" : p.pid ? `PID ${p.pid}` : null, p.user || null, p.unit || null].filter(Boolean);
+        return h("td", { title: p.command || null },
+            h("div", { title: p.process ? null : "The kernel itself listens here (as for NFS and WireGuard), or a program this server can\u2019t see." }, p.process || "No process", p.count > 1 ? h("span", { class: "sub" }, ` \u00d7${p.count}`) : null),
+            facts.length ? h("div", { class: "sub" }, facts.join(" \u00b7 ")) : null);
+    };
+    return panel("Open ports on this server",
+        h("div", { class: "toolbar ports-toolbar" },
+            h("span", { class: "sub" }, `${fw.ports.length} open port${fw.ports.length === 1 ? "" : "s"}, checked ${new Date(state.fwPortsAt || state.fwLoadedAt || Date.now()).toLocaleTimeString()}`),
+            h("span", { class: "spacer" }),
+            button(state.fwPortsBusy ? "Checking\u2026" : "Refresh", () => void loadPorts(), { ic: "refresh", disabled: state.fwPortsBusy || state.fwBusy, title: "Read the open ports again" })),
+        fw.ports.length ? h("table", { class: "grid ports-table open-ports" },
+            h("thead", {}, h("tr", {}, ["Port", "Protocol", "Process", "Description", "Listening on", "Inbound", ""].map(t => h("th", {}, t)))),
+            h("tbody", {}, fw.ports.map(p => h("tr", {},
+                h("td", { class: "mono" }, String(p.port)), h("td", {}, p.proto.toUpperCase()), program(p),
+                h("td", { class: "desc" }, p.description || h("span", { class: "sub" }, "Not known")),
+                h("td", { class: "mono" }, p.addresses.join(", ")),
+                h("td", {}, !fw.active ? h("span", { class: "sub" }, "Firewall off") : p.allowed === "anywhere" ? badge("Allowed", "ok")
+                    : p.allowed === "some" ? badge("Some sources", "info") : badge("Blocked", "bad")),
+                h("td", { class: "act" }, p.allowed === "anywhere" ? null : button("Add inbound rule", () => nsgEditor(fw, null, {
+                    direction: "inbound", destinationPorts: String(p.port), protocol: p.proto, name: `Allow-${(p.process || "port").replace(/[^A-Za-z0-9_.-]/g, "")}-${p.port}` })))))))
+            : h("p", { class: "empty" }, "No programs accept connections from other machines."),
+        h("p", { class: "help" }, "Programs listening on this server's network addresses. Hover over a process for its program file. A description starting with \u201cUsually\u201d goes by the port number alone. Docker publishes container ports around ufw, so its rules don't apply to them."));
 }
 /* Runs a firewall change; a change that would cut off Cockpit is only made after the person confirms it. */
 async function fwDo(call, done) {
@@ -266,18 +303,7 @@ function firewallPage() {
                 void fwDo(extra => SEC.firewallRules({ op: "import", ...extra }), r => `Done: ${r.changed}.`);
             }, { disabled: state.fwWorking })),
             h("p", { class: "help" }, "Import keeps each rule's action (including Limit and Reject), logging and order; application profiles become their ports. Routed (forwarding) rules can't be security rules and stay here, where they can be edited or deleted.")) : null,
-        panel("Open ports on this server",
-            fw.ports.length ? h("table", { class: "grid ports-table" },
-                h("thead", {}, h("tr", {}, ["Port", "Protocol", "Program", "Listening on", "Inbound", ""].map(t => h("th", {}, t)))),
-                h("tbody", {}, fw.ports.map(p => h("tr", {},
-                    h("td", { class: "mono" }, String(p.port)), h("td", {}, p.proto.toUpperCase()), h("td", {}, p.process || "—"),
-                    h("td", { class: "mono" }, p.addresses.join(", ")),
-                    h("td", {}, !fw.active ? h("span", { class: "sub" }, "Firewall off") : p.allowed === "anywhere" ? badge("Allowed", "ok")
-                        : p.allowed === "some" ? badge("Some sources", "info") : badge("Blocked", "bad")),
-                    h("td", { class: "act" }, p.allowed === "anywhere" ? null : button("Add inbound rule", () => nsgEditor(fw, null, {
-                        direction: "inbound", destinationPorts: String(p.port), protocol: p.proto, name: `Allow-${(p.process || "port").replace(/[^A-Za-z0-9_.-]/g, "")}-${p.port}` })))))))
-                : h("p", { class: "empty" }, "No programs accept connections from other machines."),
-            h("p", { class: "help" }, "Programs listening on this server's network addresses. Docker publishes container ports around ufw, so its rules don't apply to them.")),
+        fwPortsPanel(fw),
         fw.blocked.length ? panel("Recently blocked",
             h("table", { class: "grid ports-table" },
                 h("thead", {}, h("tr", {}, ["When", "From", "To port", "Protocol", "Interface"].map(t => h("th", {}, t)))),
