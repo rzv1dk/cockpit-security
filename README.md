@@ -92,6 +92,8 @@ It uses the installer shared by all the plugins, asks for `sudo`, and installs t
 
 ## Releases
 
+Merging a change to `main` that raises `VERSION` publishes that version: once the tests pass, the workflow creates the `vX.Y.Z` tag and the release by itself. A push to `main` whose version already has a tag publishes nothing. Pushing a `vX.Y.Z` tag by hand still works.
+
 Pushing a tag such as `v0.1.0` runs `.github/workflows/release.yml`: it checks syntax and that `VERSION`, `sec.js`, the helper and the tag agree, runs the tests, and publishes `cockpit-security-vX.Y.Z.tar.gz`, `install.sh` and `SHA256SUMS`, signed with a GitHub artifact attestation (`gh attestation verify FILE --repo rzv1dk/cockpit-security`).
 
 ## License
