@@ -20,8 +20,8 @@ Under each check that needs attention, **Fix** opens the control that fixes it, 
 | SSH | Password sign-in, root sign-in, empty passwords, keyboard-interactive sign-in and attempts per connection, from the SSH server's effective settings (`sshd -T`). No SSH server installed counts as a pass. |
 | Firewall | Whether ufw is installed and on, and whether new incoming connections are refused unless a rule allows them. The firewall itself is managed on the **Firewall** page. |
 | Updates | Whether automatic security updates (unattended-upgrades) are on, and whether a restart is waiting to finish installing updates. |
-| Sign-in protection | Whether fail2ban is running to block addresses that keep failing to sign in. |
-| Accounts | Accounts other than root with user ID 0, accounts with no password, and sudo rules that don't ask for a password. |
+| Sign-in protection | Whether fail2ban is running to block addresses that keep failing to sign in, over SSH and to Cockpit, and whether Cockpit signs out an idle session. |
+| Accounts | Accounts other than root with user ID 0, accounts with no password, sudo rules that give every command without a password (rules for named commands pass), and whether new passwords are checked for length. |
 | Kernel | Memory protections (address layout randomisation, hidden kernel addresses, kernel log limited to administrators), network protections (SYN flood protection, ICMP redirects, spoofed source addresses), AppArmor and system auditing (auditd). |
 | Services | The ports that accept connections from other machines, and which program owns each. |
 
@@ -37,6 +37,16 @@ Under each check that needs attention, **Fix** opens the control that fixes it, 
 | Kernel protections | the memory and network settings the Overview checks (`/etc/sysctl.d/60-cockpit-security.conf`), applied at once | Yes: the old values come back |
 | System auditing (Strict) | installs and starts auditd | Yes: stopped |
 | Lock accounts with no password | `passwd -l` for each account with an empty password | No: set a password to use one again |
+| Emergency lockdown (Strict) | closes the server to everything except Tailscale and Cockpit: every inbound Allow rule is turned off, inbound rules made outside Security are removed, two rules let your tailnet and Cockpit's port in, and the default for incoming connections becomes deny. It is a firewall change, so it opens the Firewall page to be kept within 60 seconds. Applied only by itself, never from Lock down | Yes: the rules and the default come back exactly as they were |
+| SSH: administrators only (Strict) | `AllowGroups` with the administrator groups that exist (sudo, wheel, admin) and root's own group, in the same drop-in file and with the same keep countdown as the other SSH controls | Yes |
+| Block repeated failed sign-ins to Cockpit | fail2ban's own PAM sign-in filter, reading the journal (`/etc/fail2ban/jail.d/cockpit-security-cockpit.local`): five failures block the address for ten minutes | Yes |
+| Sign out of Cockpit when idle | `IdleTimeout = 15` under `[Session]` in `/etc/cockpit/cockpit.conf`, leaving the rest of the file as it is. Takes effect the next time Cockpit's web service starts | Yes: the earlier value comes back |
+| Ask for a password on every sudo | in `/etc/sudoers` and `/etc/sudoers.d`, `NOPASSWD` becomes `PASSWD` for rules that give every command. Each file is checked with `visudo` first. Rules for named commands are left alone. Refused when an affected account has no password to type, or a rule can't be matched to accounts | Yes: the files are put back |
+| Strong passwords | installs libpam-pwquality and sets `minlen = 12` (`/etc/security/pwquality.conf.d/60-cockpit-security.conf`). Applies when a password is next set | Yes |
+| Block unused kernel modules | `/etc/modprobe.d/60-cockpit-security.conf` stops dccp, sctp, rds, tipc, cramfs, freevxfs, jffs2, hfs and hfsplus from loading. One that is in use is left alone | Yes |
+| Block USB storage (Strict) | `/etc/modprobe.d/60-cockpit-security-usb.conf` stops usb-storage and uas from loading. Refused while a USB drive is in use. Applied only by itself | Yes |
+| Check program files weekly (Strict) | a weekly timer compares installed program files with their packages (`dpkg --verify`, settings files left out); the Overview lists any that differ, and a new difference is sent as an alert | Yes |
+| Alert on root sign-ins and new SSH keys (Strict) | a timer every 5 minutes sends an alert, through Updates' notifications under Security, when root signs in over SSH or Cockpit, an account's `authorized_keys` is added or changed, or a new account gets user ID 0 | Yes |
 
 **SSH changes can't lock you out.** The settings are checked with `sshd -t` and read back with `sshd -T` (if another setting takes priority, the change is undone at once and says which). Then a banner counts down two minutes: open a new SSH session, check you can still sign in, and click **Keep changes**. If you don't, a systemd timer puts the old settings back. Undoing a control (loosening) needs no countdown.
 
@@ -73,7 +83,6 @@ Security opens only with Cockpit's administrative access: in limited access it s
 
 ## Planned
 
-- **Emergency lockdown**: close everything except Tailscale and Cockpit in one step, through the firewall and its 60-second undo.
 - An **Audit** report against a published benchmark such as the CIS Ubuntu Benchmark, exportable.
 
 ## Install

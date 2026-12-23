@@ -21,7 +21,7 @@ import time
 import uuid
 from pathlib import Path
 
-VERSION = "0.3.2"
+VERSION = "0.4.0"
 RUNNER = "/usr/local/sbin/cockpit-security-runner"
 ETC = Path("/etc/cockpit-security")
 STATE = Path("/var/lib/cockpit-security")
@@ -221,7 +221,10 @@ def sshd_config():
     settings = {}
     for line in done.stdout.splitlines():
         key, _, value = line.partition(" ")
-        settings.setdefault(key.lower(), value.strip())
+        if key.lower() in ("allowgroups", "allowusers") and key.lower() in settings:
+            settings[key.lower()] += " " + value.strip()  # one line per name: all of them count
+        else:
+            settings.setdefault(key.lower(), value.strip())
     return settings
 
 
@@ -338,11 +341,15 @@ def account_checks(passwd_text, shadow_text, sudoers):
         out.append(check("empty-passwords", area, "Accounts without a password", "fail" if empty else "pass",
                          f"{', '.join(empty)} can sign in with no password." if empty else "Every account has a password or is locked.",
                          "Set a password (passwd NAME) or lock the account (passwd -l NAME)."))
-    nopasswd = sorted({name for name, text in sudoers.items()
-                       if any("NOPASSWD" in line.split("#", 1)[0] for line in text.splitlines())})
+    # A rule for every command is the risk; one for named commands is how scheduled jobs and other programs are let in.
+    rules = {name: [line.split("#", 1)[0] for line in text.splitlines() if "NOPASSWD" in line.split("#", 1)[0] and not line.lstrip().startswith("Defaults")]
+             for name, text in sudoers.items()}
+    nopasswd = sorted(name for name, lines in rules.items() if any(re.search(r"NOPASSWD\s*:\s*ALL\s*$", line) for line in lines))
+    named = sorted(name for name, lines in rules.items() if lines and name not in nopasswd)
     out.append(check("sudo-nopasswd", area, "sudo without a password", "warn" if nopasswd else "pass",
-                     f"Some sudo rules don't ask for a password ({', '.join(nopasswd)})." if nopasswd else "sudo always asks for a password.",
-                     "Remove NOPASSWD from these rules unless a service needs it."))
+                     f"Some sudo rules give every command without a password ({', '.join(nopasswd)})." if nopasswd
+                     else (f"sudo asks for a password, except for the named commands in {', '.join(named)}." if named else "sudo always asks for a password."),
+                     "Apply Ask for a password on every sudo in Security > Controls, or remove NOPASSWD from these rules."))
     return out
 
 
@@ -433,7 +440,8 @@ def checks():
     shadow = read("/etc/shadow")
     listening = listening_services()
     items = [*ssh_checks(ssh), *firewall_checks(ufw_status()), *update_checks(), *signin_checks(ssh is not None),
-             *account_checks(passwd, shadow, sudoers_files()), *kernel_checks(env["container"]), *service_checks(listening)]
+             *account_checks(passwd, shadow, sudoers_files()), *kernel_checks(env["container"]), *service_checks(listening),
+             *who_checks(ssh, env["container"])]
     for item in items:
         item["control"] = CONTROL_FOR.get(item["id"], "")
     scored = [c for c in items if c["status"] in ("pass", "warn", "fail")]
@@ -462,7 +470,8 @@ CONTROL_FOR = {"ssh-root": "ssh-defaults", "ssh-empty": "ssh-defaults", "ssh-tri
                "ssh-passwords": "ssh-keys-only", "ssh-keyboard": "ssh-keys-only", "auto-updates": "updates:security",
                "fail2ban": "fail2ban", "kernel-memory": "kernel", "kernel-network": "kernel", "auditd": "auditd",
                "empty-passwords": "lock-empty", "firewall": "page:firewall", "firewall-incoming": "page:firewall",
-               "reboot": "system:restart"}
+               "reboot": "system:restart", "cockpit-signin": "cockpit-signin", "cockpit-idle": "cockpit-idle",
+               "sudo-nopasswd": "sudo-password", "password-quality": "password-quality", "modules": "modules"}
 
 
 def read_json(path, default):
@@ -703,9 +712,443 @@ def lock_empty():
     return names
 
 
+# ---------- More controls: who may use SSH, Cockpit sign-in, sudo, passwords, kernel modules, file checks, alerts ----------
+F2B_COCKPIT = Path("/etc/fail2ban/jail.d/cockpit-security-cockpit.local")
+COCKPIT_CONF = Path("/etc/cockpit/cockpit.conf")
+COCKPIT_IDLE = 15  # minutes
+SUDOERS_DIR = Path("/etc/sudoers.d")
+SUDO_BACKUP = STATE / "sudo-backup"
+NOPASSWD_ALL = re.compile(r"NOPASSWD\s*:\s*(?=ALL\s*$)")
+PWQUALITY_FILE = Path("/etc/security/pwquality.conf.d/60-cockpit-security.conf")
+PWQUALITY_MAIN = Path("/etc/security/pwquality.conf")
+PAM_PASSWORD = Path("/etc/pam.d/common-password")
+PASSWORD_LENGTH = 12
+MODPROBE_FILE = Path("/etc/modprobe.d/60-cockpit-security.conf")
+MODPROBE_USB = Path("/etc/modprobe.d/60-cockpit-security-usb.conf")
+# Rarely used network protocols and filesystems: each has had kernel flaws, and a server seldom needs any of them.
+RARE_MODULES = ("dccp", "sctp", "rds", "tipc", "cramfs", "freevxfs", "jffs2", "hfs", "hfsplus")
+USB_MODULES = ("usb-storage", "uas")
+INTEGRITY_FILE = STATE / "integrity.json"
+INTEGRITY_UNIT = "cockpit-security-integrity"
+WATCH_FILE = STATE / "watch.json"
+WATCH_UNIT = "cockpit-security-watch"
+NOTIFY = "/usr/local/sbin/cockpit-notify"
+UNITS = Path("/etc/systemd/system")
+ADMIN_GROUPS = ("sudo", "wheel", "admin")
+
+
+def admin_groups(group_text=None):
+    """The administrator groups that exist here, each with its members."""
+    found = {}
+    for f in (line.split(":") for line in (read("/etc/group", "") if group_text is None else group_text).splitlines()):
+        if len(f) >= 4 and f[0] in ADMIN_GROUPS:
+            found[f[0]] = [name for name in f[3].split(",") if name]
+    return found
+
+
+def ssh_admin_setting():
+    """AllowGroups for SSH: the administrator groups, and root's own group so root's key still works."""
+    groups = list(admin_groups())
+    return [("AllowGroups", " ".join([*groups, "root"]))] if groups else []
+
+
+SSH_SETTINGS["ssh-admins-only"] = ssh_admin_setting()
+
+
+def who_checks(config, container):
+    """Checks for the controls added in 0.4.0. None of them is new advice about something that was passing before:
+    the optional ones report as Info until they are turned on."""
+    out = []
+    if config is not None:
+        limited = config.get("allowgroups") or config.get("allowusers")
+        out.append(check("ssh-who", "SSH", "Who may sign in", "pass" if limited else "info",
+                         f"Only these may sign in over SSH: {limited}." if limited else "Any account with a password or key may sign in over SSH."))
+    f2b = service_active("fail2ban")
+    out.append(check("cockpit-signin", "Sign-in protection", "Repeated failed sign-ins to Cockpit", "pass" if f2b and F2B_COCKPIT.exists() else "warn",
+                     "fail2ban blocks addresses that keep failing to sign in to Cockpit." if f2b and F2B_COCKPIT.exists()
+                     else "Nothing blocks addresses that keep failing to sign in to Cockpit.", "Apply Block repeated failed sign-ins to Cockpit in Security > Controls."))
+    idle = cockpit_idle()
+    out.append(check("cockpit-idle", "Sign-in protection", "Cockpit sign-out when idle", "pass" if idle else "warn",
+                     f"Cockpit signs out after {idle} minutes without use." if idle else "A Cockpit session left open stays signed in.",
+                     "Apply Sign out of Cockpit when idle in Security > Controls."))
+    length = password_length()
+    out.append(check("password-quality", "Accounts", "Password strength", "pass" if length >= PASSWORD_LENGTH else "warn",
+                     f"New passwords need at least {length} characters and are checked against common ones." if length >= PASSWORD_LENGTH
+                     else ("New passwords are checked, but may be shorter than 12 characters." if length else "New passwords aren't checked for length or strength."),
+                     "Apply Strong passwords in Security > Controls."))
+    host = "Managed by the host. This is a container, so the kernel of the machine it runs on applies."
+    if container:
+        out.append(check("modules", "Kernel", "Unused kernel modules", "host", host))
+    else:
+        out.append(check("modules", "Kernel", "Unused kernel modules", "pass" if MODPROBE_FILE.exists() else "warn",
+                         "Rarely used network protocols and filesystems can't be loaded." if MODPROBE_FILE.exists()
+                         else "Rarely used network protocols and filesystems can still be loaded on demand.",
+                         "Apply Block unused kernel modules in Security > Controls."))
+    result = read_json(INTEGRITY_FILE, {})
+    if not (UNITS / f"{INTEGRITY_UNIT}.timer").exists():
+        out.append(check("integrity", "Services", "System files match their packages", "info", "Not checked. It's optional: a weekly comparison of installed programs with their packages."))
+    elif not isinstance(result.get("changed"), list):
+        out.append(check("integrity", "Services", "System files match their packages", "info", "The first check hasn't finished yet."))
+    else:
+        changed = result["changed"]
+        shown = ", ".join(changed[:5]) + (f" and {len(changed) - 5} more" if len(changed) > 5 else "")
+        out.append(check("integrity", "Services", "System files match their packages", "fail" if changed else "pass",
+                         f"{len(changed)} program file{'' if len(changed) == 1 else 's'} differ from the package they came from: {shown}." if changed
+                         else "Every installed program file matches its package.",
+                         "Find out why they changed. If you didn't change them, reinstall their packages (apt install --reinstall)."))
+    return out
+
+
+def cockpit_idle(text=None):
+    """Minutes before Cockpit signs out an idle session, from cockpit.conf; 0 when it never does."""
+    section = ""
+    for line in (read(COCKPIT_CONF, "") if text is None else text).splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            section = line.strip("[]").strip().lower()
+        elif section == "session" and re.match(r"idletimeout\s*=", line, re.I):
+            value = line.split("=", 1)[1].strip()
+            return int(value) if value.isdigit() else 0
+    return 0
+
+
+def cockpit_conf_set(text, minutes):
+    """cockpit.conf with [Session] IdleTimeout set to minutes, or taken out when minutes is None. Everything else stays."""
+    lines, out, section, done = text.splitlines(), [], "", False
+    for line in lines:
+        bare = line.strip()
+        if bare.startswith("["):
+            if section == "session" and not done and minutes is not None:
+                out.append(f"IdleTimeout = {minutes}")
+                done = True
+            section = bare.strip("[]").strip().lower()
+        elif section == "session" and re.match(r"idletimeout\s*=", bare, re.I):
+            if minutes is not None and not done:
+                out.append(f"IdleTimeout = {minutes}")
+                done = True
+            continue
+        out.append(line)
+    if minutes is not None and not done:
+        out += ([] if section == "session" else ([""] if out and out[-1].strip() else []) + ["[Session]"]) + [f"IdleTimeout = {minutes}"]
+    return "\n".join(out).rstrip("\n") + "\n" if out else ""
+
+
+def cockpit_idle_apply():
+    before = read(COCKPIT_CONF)
+    ensure()
+    if not (STATE / "cockpit-idle.json").exists():
+        write_json(STATE / "cockpit-idle.json", {"existed": before is not None, "minutes": cockpit_idle(before or "")})
+    write_text(COCKPIT_CONF, cockpit_conf_set(before or "", COCKPIT_IDLE))
+
+
+def cockpit_idle_undo():
+    saved = read_json(STATE / "cockpit-idle.json", {})
+    text = cockpit_conf_set(read(COCKPIT_CONF, ""), saved.get("minutes") or None)
+    if saved.get("existed") is False and not text.replace("[Session]", "").strip():
+        COCKPIT_CONF.unlink(missing_ok=True)
+    else:
+        write_text(COCKPIT_CONF, text)
+    (STATE / "cockpit-idle.json").unlink(missing_ok=True)
+
+
+def cockpit_signin_apply():
+    apt_install("fail2ban")
+    # fail2ban's own filter for PAM sign-in failures, which is what a failed Cockpit sign-in is recorded as.
+    write_text(F2B_COCKPIT, MANAGED + "\n[pam-generic]\nenabled = true\nbackend = systemd\nmaxretry = 5\n")
+    tool(["systemctl", "enable", "fail2ban.service"], timeout=30)
+    done = tool(["systemctl", "restart", "fail2ban.service"], timeout=60)
+    if done.returncode or not service_active("fail2ban"):
+        F2B_COCKPIT.unlink(missing_ok=True)
+        tool(["systemctl", "restart", "fail2ban.service"], timeout=60)
+        raise RuntimeError("fail2ban didn't start with the Cockpit rule, so it was taken out again: " + (done.stderr or done.stdout).strip()[-300:])
+
+
+def cockpit_signin_undo():
+    F2B_COCKPIT.unlink(missing_ok=True)
+    if F2B_JAIL.exists():
+        tool(["systemctl", "restart", "fail2ban.service"], timeout=60)  # the SSH rule stays
+    else:
+        tool(["systemctl", "disable", "--now", "fail2ban.service"], timeout=60)
+
+
+def shadow_state(shadow_text=None):
+    """{account: whether it has a password it can type}."""
+    text = read("/etc/shadow", "") if shadow_text is None else shadow_text
+    return {f[0]: bool(f[1]) and not f[1].startswith(("!", "*")) for f in (line.split(":") for line in text.splitlines()) if len(f) > 1}
+
+
+def sudo_plan(files=None, passwd_text=None, group_text=None, shadow_text=None):
+    """The sudo rules that give every command without a password, per file, and why they can't be changed safely, if so.
+    Rules for named commands are left alone: those are what scheduled jobs and other programs rely on."""
+    files = sudoers_files() if files is None else files
+    passwd = [line.split(":") for line in (read("/etc/passwd", "") if passwd_text is None else passwd_text).splitlines()]
+    groups = {f[0]: (f[2], [n for n in f[3].split(",") if n]) for f in
+              (line.split(":") for line in (read("/etc/group", "") if group_text is None else group_text).splitlines()) if len(f) >= 4}
+    typed = shadow_state(shadow_text)
+    plan, people, unclear = {}, set(), []
+    for name, text in files.items():
+        lines = [line for line in text.splitlines() if NOPASSWD_ALL.search(line.split("#", 1)[0]) and not line.lstrip().startswith(("#", "Defaults"))]
+        if not lines:
+            continue
+        plan[name] = lines
+        for line in lines:
+            who = line.split()[0]
+            if who.startswith("%") and who[1:] in groups:
+                gid, members = groups[who[1:]]
+                people.update(members, (f[0] for f in passwd if len(f) > 3 and f[3] == gid))
+            elif not who.startswith(("%", "#", "+")) and who != "ALL" and not who.isupper() and any(f[0] == who for f in passwd):
+                people.add(who)
+            else:
+                unclear.append(who)
+    without = sorted(name for name in people if name != "root" and not typed.get(name))
+    reason = ""
+    if unclear:
+        reason = f"A rule is for {', '.join(sorted(set(unclear)))}, which can't be matched to accounts here, so it isn't changed. Edit it with visudo."
+    elif without:
+        reason = (f"{', '.join(without)} {'has' if len(without) == 1 else 'have'} no password to type, so sudo would stop working for "
+                  f"{'that account' if len(without) == 1 else 'those accounts'}. Set a password first (passwd NAME).")
+    return {"files": plan, "accounts": sorted(people), "reason": reason}
+
+
+def sudo_apply():
+    plan = sudo_plan()
+    if plan["reason"] or not plan["files"]:
+        raise RuntimeError(plan["reason"] or "Every sudo rule already asks for a password.")
+    if not shutil.which("visudo"):
+        raise RuntimeError("visudo isn't installed, so the rules can't be checked before they are changed. Nothing was changed.")
+    SUDO_BACKUP.mkdir(parents=True, mode=0o700, exist_ok=True)
+    changed = []
+    try:
+        for name in plan["files"]:
+            path = Path(name)
+            before = path.read_text()
+            def ask(line):  # the rule itself changes; a remark after it stays
+                rule, mark, remark = line.partition("#")
+                return NOPASSWD_ALL.sub("PASSWD: ", rule.rstrip()) + (rule[len(rule.rstrip()):] + mark + remark if mark else "")
+            after = "\n".join(ask(line) if line in plan["files"][name] else line for line in before.splitlines()) + "\n"
+            fd, temp = tempfile.mkstemp(prefix=".cockpit-security-", dir=STATE)
+            with os.fdopen(fd, "w") as handle:
+                handle.write(after)
+            ok = tool(["visudo", "-cf", temp], timeout=30)
+            os.unlink(temp)
+            if ok.returncode:
+                raise RuntimeError(f"The changed {name} didn't pass visudo's check: " + (ok.stderr or ok.stdout).strip()[-300:])
+            backup = SUDO_BACKUP / name.strip("/").replace("/", "__")
+            if not backup.exists():
+                write_text(backup, before, 0o600)
+            write_text(path, after, 0o440)
+            changed.append((path, before))
+        whole = tool(["visudo", "-c"], timeout=30)
+        if whole.returncode:
+            raise RuntimeError("sudo's rules didn't pass visudo's check afterwards: " + (whole.stderr or whole.stdout).strip()[-300:])
+    except (RuntimeError, OSError):
+        for path, before in changed:
+            write_text(path, before, 0o440)
+        raise
+    return [str(path) for path, _ in changed]
+
+
+def sudo_undo():
+    if not SUDO_BACKUP.is_dir():
+        return
+    for backup in sorted(SUDO_BACKUP.iterdir()):
+        target = Path("/" + backup.name.replace("__", "/"))
+        if target.parent in (SUDOERS_DIR, Path("/etc")) and target.exists():
+            write_text(target, backup.read_text(), 0o440)
+        backup.unlink()
+    SUDO_BACKUP.rmdir()
+
+
+def password_length():
+    """The shortest new password allowed, or 0 when passwords aren't checked at all."""
+    if "pam_pwquality" not in read(PAM_PASSWORD, ""):
+        return 0
+    found = 8  # pam_pwquality's own default
+    folder = PWQUALITY_FILE.parent
+    for path in [PWQUALITY_MAIN, *(sorted(folder.glob("*.conf")) if folder.is_dir() else [])]:
+        match = re.findall(r"^\s*minlen\s*=\s*(\d+)", read(path, ""), re.M)
+        if match:
+            found = int(match[-1])
+    return found
+
+
+def password_apply():
+    apt_install("libpam-pwquality")  # Ubuntu adds it to the password rules as it installs
+    write_text(PWQUALITY_FILE, MANAGED + f"\nminlen = {PASSWORD_LENGTH}\n")
+    if password_length() < PASSWORD_LENGTH:
+        PWQUALITY_FILE.unlink(missing_ok=True)
+        raise RuntimeError("The password check isn't part of this server's sign-in rules (/etc/pam.d/common-password), so the setting would do nothing. It was taken out again.")
+
+
+def password_undo():
+    PWQUALITY_FILE.unlink(missing_ok=True)
+
+
+def loaded_modules():
+    return {line.split()[0].replace("_", "-") for line in read("/proc/modules", "").splitlines() if line.split()}
+
+
+def modules_text(names):
+    return MANAGED + "\n" + "".join(f"install {name} /bin/false\nblacklist {name}\n" for name in names)
+
+
+def modules_apply():
+    in_use = loaded_modules()
+    names = [name for name in RARE_MODULES if name not in in_use]  # one in use is needed here, so it stays
+    write_text(MODPROBE_FILE, modules_text(names))
+    return [name for name in RARE_MODULES if name in in_use]
+
+
+def usb_apply():
+    if loaded_modules() & set(USB_MODULES):
+        raise RuntimeError("A USB drive is connected, or was since the last restart, so USB storage is in use. Unplug it and restart, then try again.")
+    write_text(MODPROBE_USB, modules_text(USB_MODULES))
+
+
+def unit_files(name, description, command, calendar, extra=""):
+    write_text(UNITS / f"{name}.service", f"[Unit]\nDescription={description}\n\n[Service]\nType=oneshot\nExecStart={RUNNER} {command}\nNice=19\nIOSchedulingClass=idle\n")
+    write_text(UNITS / f"{name}.timer", f"[Unit]\nDescription={description}\n\n[Timer]\nOnCalendar={calendar}\n{extra}\n[Install]\nWantedBy=timers.target\n")
+    tool(["systemctl", "daemon-reload"], timeout=60)
+    done = tool(["systemctl", "enable", "--now", f"{name}.timer"], timeout=60)
+    if done.returncode:
+        raise RuntimeError(f"Couldn't start {name}.timer: " + (done.stderr or done.stdout).strip()[-300:])
+
+
+def unit_remove(name):
+    tool(["systemctl", "disable", "--now", f"{name}.timer"], timeout=60)
+    for suffix in ("timer", "service"):
+        (UNITS / f"{name}.{suffix}").unlink(missing_ok=True)
+    tool(["systemctl", "daemon-reload"], timeout=60)
+
+
+def need_systemd():
+    if not has_systemd():
+        raise RuntimeError("This needs systemd, which isn't running here.")
+
+
+def integrity_scan():
+    """Compare installed program files with their packages (dpkg --verify). Settings files are left out: those are
+    meant to be changed."""
+    done = tool(["dpkg", "--verify"], timeout=3600)
+    changed = []
+    for line in done.stdout.splitlines():
+        match = re.match(r"(\S{9})\s+(?:([a-z])\s+)?(/.*)$", line)
+        if match and match[1][2:3] == "5" and match[2] != "c":
+            changed.append(match[3][:300])
+    ensure()
+    previous = read_json(INTEGRITY_FILE, {})
+    write_json(INTEGRITY_FILE, {"at": int(time.time()), "changed": sorted(changed)[:500]})
+    new = sorted(set(changed) - set(previous.get("changed") or [])) if isinstance(previous.get("changed"), list) else []
+    if new:
+        notify_send("Program files changed", f"{len(new)} installed program file{'' if len(new) == 1 else 's'} no longer match the package they came from:\n" + "\n".join(new[:20]))
+    return {"changed": len(changed)}
+
+
+def integrity_apply():
+    need_systemd()
+    unit_files(INTEGRITY_UNIT, "Cockpit Security: check that program files match their packages", "integrity-scan", "weekly", "Persistent=true\nRandomizedDelaySec=1h\n")
+    tool(["systemctl", "start", "--no-block", f"{INTEGRITY_UNIT}.service"], timeout=30)  # the first check, in the background
+
+
+def integrity_undo():
+    unit_remove(INTEGRITY_UNIT)
+    INTEGRITY_FILE.unlink(missing_ok=True)
+
+
+def notify_ready():
+    """Why alerts can't be sent, or "" when Updates' notifications are set up with Security ticked."""
+    if not os.access(NOTIFY, os.X_OK):
+        return "Alerts are sent with Updates' notifications, and Updates isn't installed."
+    try:
+        status = json.loads(tool([NOTIFY, "status"], timeout=30).stdout)
+    except ValueError:
+        return "Updates' notifications couldn't be read."
+    if not status.get("enabled") or not status.get("events", {}).get("firewall"):
+        return "Turn notifications on in Updates > Notifications, with Security ticked, first."
+    return ""
+
+
+def notify_send(title, message):
+    """One alert through Updates' notifications (under its Security heading). Never an error for the caller."""
+    if not os.access(NOTIFY, os.X_OK):
+        return False
+    clean = lambda text, limit: re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", " ", str(text))[:limit]  # noqa: E731
+    host = os.uname().nodename
+    return tool([NOTIFY, "send", "firewall", clean(f"{title.lstrip('- ')} on {host}", 150), clean(message, 3000)], timeout=60).returncode == 0
+
+
+ROOT_SSH = re.compile(r"Accepted (\S+) for root from (\S+)")
+ROOT_COCKPIT = re.compile(r"pam_unix\(cockpit:session\): session opened for user root")
+
+
+def key_prints(passwd_text=None):
+    """{authorized_keys file: its fingerprint} for every account that could sign in."""
+    import hashlib
+    found = {}
+    for f in (line.split(":") for line in (read("/etc/passwd", "") if passwd_text is None else passwd_text).splitlines()):
+        if len(f) < 7 or f[6].endswith(("nologin", "false")):
+            continue
+        for name in ("authorized_keys", "authorized_keys2"):
+            text = read(f"{f[5]}/.ssh/{name}")
+            if text and text.strip():
+                found[f"{f[0]}: {f[5]}/.ssh/{name}"] = hashlib.sha256(text.encode()).hexdigest()
+    return found
+
+
+def watch(entries=None, now=None):
+    """Run every 5 minutes by its timer: tell of a sign-in as root, an SSH key added or changed, and a new account
+    with full root rights, each once. The first run only notes how things are."""
+    now = int(time.time()) if now is None else now
+    state = read_json(WATCH_FILE, {})
+    keys = key_prints()
+    roots = sorted(f[0] for f in (line.split(":") for line in read("/etc/passwd", "").splitlines()) if len(f) > 3 and f[2] == "0")
+    alerts = []
+    if isinstance(state.get("since"), int):
+        since = max(state["since"], now - 3600)  # after a long gap, old sign-ins are old news
+        for e in (journal_json([f"--since=@{since}"], 5000) if entries is None else entries):
+            ssh = ROOT_SSH.search(e["MESSAGE"]) if e.get("SYSLOG_IDENTIFIER", "").startswith("sshd") else None
+            if ssh:
+                alerts.append(("root signed in over SSH", f"From {ssh[2]}, with a {'key' if ssh[1] == 'publickey' else 'password'}."))
+            elif ROOT_COCKPIT.search(e["MESSAGE"]):
+                alerts.append(("root signed in to Cockpit", "A Cockpit session was opened as root."))
+        old = state.get("keys") if isinstance(state.get("keys"), dict) else {}
+        for name, print_ in keys.items():
+            if name not in old:
+                alerts.append(("SSH keys added for an account", f"{name} is new."))
+            elif old[name] != print_:
+                alerts.append(("SSH keys changed for an account", f"{name} was changed."))
+        for name in roots:
+            if name not in (state.get("roots") or roots):
+                alerts.append(("New account with full root rights", f"{name} now has user ID 0."))
+    sent = sum(1 for title, message in alerts[:10] if notify_send(title, message))
+    ensure()
+    write_json(WATCH_FILE, {"since": now, "keys": keys, "roots": roots})
+    return {"alerts": len(alerts), "sent": sent}
+
+
+def alerts_apply():
+    need_systemd()
+    reason = notify_ready()
+    if reason:
+        raise RuntimeError(reason)
+    WATCH_FILE.unlink(missing_ok=True)  # start from how things are now
+    unit_files(WATCH_UNIT, "Cockpit Security: alert on root sign-ins and new SSH keys", "watch", "*:0/5", "AccuracySec=30s\n")
+    watch()
+
+
+def alerts_undo():
+    unit_remove(WATCH_UNIT)
+    WATCH_FILE.unlink(missing_ok=True)
+
+
 CONTROL_TITLES = {"ssh-defaults": "SSH: safe defaults", "ssh-keys-only": "SSH: keys only",
                   "fail2ban": "Block repeated failed sign-ins", "kernel": "Kernel protections", "auditd": "System auditing",
-                  "lock-empty": "Lock accounts with no password"}
+                  "lock-empty": "Lock accounts with no password",
+                  "lockdown": "Emergency lockdown", "ssh-admins-only": "SSH: administrators only",
+                  "cockpit-signin": "Block repeated failed sign-ins to Cockpit", "cockpit-idle": "Sign out of Cockpit when idle",
+                  "sudo-password": "Ask for a password on every sudo", "password-quality": "Strong passwords",
+                  "modules": "Block unused kernel modules", "usb-storage": "Block USB storage",
+                  "integrity": "Check program files weekly", "signin-alerts": "Alert on root sign-ins and new SSH keys"}
 
 
 def controls_state(data=None):
@@ -724,10 +1167,12 @@ def controls_state(data=None):
             return "n/a"
         return "on" if all(s == "pass" for s in found) else "off"
 
-    def control(ident, area, description, changes, ids, managed, reason="", warning="", undo=True, recommended=True):
+    def control(ident, area, description, changes, ids, managed, reason="", warning="", undo=True, recommended=True, on=None, alone=False):
+        # alone: applied only by itself from the Controls table, never as part of Lock down's Recommended or Strict choice.
+        # on: for a control no check stands for (an optional one), whether it is in place now.
         return {"id": ident, "title": CONTROL_TITLES[ident], "area": area, "description": description, "changes": changes,
-                "checks": list(ids), "state": state(*ids), "managed": managed, "available": not reason, "reason": reason,
-                "warning": warning, "canUndo": undo and managed, "recommended": recommended}
+                "checks": list(ids), "state": state(*ids) if on is None else ("on" if on else "off"), "managed": managed, "available": not reason, "reason": reason,
+                "warning": warning, "canUndo": undo and managed, "recommended": recommended, "alone": alone}
 
     no_ssh = "No SSH server is installed." if ssh is None else ""
     out = [
@@ -755,11 +1200,146 @@ def controls_state(data=None):
                 [f"Runs passwd -l for: {', '.join(empty)}" if empty else "Nothing to lock"], ("empty-passwords",), False,
                 "" if empty else "Every account has a password or is locked.", "To use one of these accounts again, set a password for it (passwd NAME).", undo=False),
     ]
+    out += more_controls(control, ssh, ours, keys, container)
     return {"controls": out, "pending": ssh_pending(), "keys": keys, "environment": data["environment"]}
 
 
-APPLY = {"fail2ban": fail2ban_apply, "kernel": kernel_apply, "auditd": auditd_apply}
-UNDO = {"fail2ban": fail2ban_undo, "kernel": kernel_undo, "auditd": auditd_undo}
+def more_controls(control, ssh, ours, keys, container):
+    """The controls added in 0.4.0, in the same shape as the first six."""
+    no_ssh = "No SSH server is installed." if ssh is None else ""
+    admins = admin_groups()
+    members = sorted({name for names in admins.values() for name in names})
+    setting = ssh_admin_setting()
+    left_out = [name for name in keys if name != "root" and name not in members]
+    plan = sudo_plan()
+    in_use = loaded_modules()
+    locked = lockdown_saved() is not None
+    firewall_on = bool(shutil.which("ufw")) and ufw_active()
+    host = "This is a container: kernel modules belong to the machine it runs on." if container else ""
+    return [
+        control("lockdown", "Firewall", "Closes this server to everything except Tailscale and Cockpit, in one step. Outgoing connections aren't touched.",
+                ["Turns off every inbound Allow rule, and removes inbound rules made outside Security", "Adds Lockdown-Tailscale (anything from your tailnet) and Lockdown-Cockpit (Cockpit's port, from anywhere)",
+                 "Sets the default for incoming connections to deny", "Undo puts the rules and the default back exactly as they were"],
+                (), locked, "" if locked or firewall_on else "The firewall is off. Turn it on in Security > Firewall first.",
+                "SSH and every published service stop being reachable except over Tailscale. You have 60 seconds to keep the change on the Firewall page, or it is undone. Rules you change while locked down are replaced when you undo it.",
+                recommended=False, on=locked, alone=True),
+        control("ssh-admins-only", "SSH", "Only administrators (and root, with its key) may sign in over SSH. Cockpit's own sign-in isn't affected.",
+                [f"Writes {SSHD_DROPIN}: {setting[0][0]} {setting[0][1]}" if setting else "Nothing to write", "Reloads the SSH server"],
+                (), "ssh-admins-only" in ours,
+                no_ssh or ("" if setting else "This server has no administrators group (sudo, wheel or admin).") or ("" if members or "root" in keys else "No account is an administrator, so this would lock everyone out of SSH."),
+                f"Administrators: {', '.join(members) or 'none'}." + (f" {', '.join(left_out)} {'has' if len(left_out) == 1 else 'have'} an SSH key but isn't an administrator, and loses SSH access." if left_out else "")
+                + f" You have {SSH_KEEP_SECONDS // 60} minutes to check a new SSH sign-in and keep the change.", recommended=False, on="ssh-admins-only" in ours),
+        control("cockpit-signin", "Sign-in protection", "Addresses that keep failing to sign in to Cockpit are blocked for a while.",
+                ["Installs fail2ban if needed", f"Writes {F2B_COCKPIT} (fail2ban's own sign-in failure filter, reading the journal)", "Restarts fail2ban"],
+                ("cockpit-signin",), F2B_COCKPIT.exists(), "",
+                "Five wrong passwords from one address block that address for ten minutes, on every port. That includes you: wait, or unban it with fail2ban-client."),
+        control("cockpit-idle", "Sign-in protection", f"Cockpit signs out a session that hasn't been used for {COCKPIT_IDLE} minutes.",
+                [f"Sets IdleTimeout = {COCKPIT_IDLE} under [Session] in {COCKPIT_CONF}; the rest of the file stays"], ("cockpit-idle",),
+                (STATE / "cockpit-idle.json").exists(), "", "It takes effect the next time Cockpit's web service starts: after everyone has signed out for a minute or two, or after a restart."),
+        control("sudo-password", "Accounts", "sudo asks for the account's password before any command, where it now gives every command without one.",
+                [f"In {name}: NOPASSWD becomes PASSWD for {len(lines)} rule{'' if len(lines) == 1 else 's'}" for name, lines in plan["files"].items()]
+                + ["Each file is checked with visudo before it replaces the old one, and the old one is kept for Undo", "Rules for named commands are left alone"]
+                if plan["files"] else ["Nothing to change"], ("sudo-nopasswd",), SUDO_BACKUP.is_dir(),
+                plan["reason"] or ("" if plan["files"] or SUDO_BACKUP.is_dir() else "No rule gives every command without a password."),
+                f"Affects: {', '.join(plan['accounts']) or 'nobody'}. Scripts that run sudo for these accounts without a terminal stop working."),
+        control("password-quality", "Accounts", f"New passwords need at least {PASSWORD_LENGTH} characters and can't be a common or trivially simple one.",
+                ["Installs libpam-pwquality if needed (Ubuntu adds it to the password rules)", f"Writes {PWQUALITY_FILE}: minlen = {PASSWORD_LENGTH}"],
+                ("password-quality",), PWQUALITY_FILE.exists(), "", "Passwords that exist now keep working; the rule applies the next time one is set."),
+        control("modules", "Kernel", "Stops rarely used network protocols and filesystems from being loaded, so a flaw in one can't be reached.",
+                [f"Writes {MODPROBE_FILE}: " + ", ".join(name for name in RARE_MODULES if name not in in_use)]
+                + ([f"Left alone because in use here: {', '.join(name for name in RARE_MODULES if name in in_use)}"] if set(RARE_MODULES) & in_use else []),
+                ("modules",), MODPROBE_FILE.exists(), host, "Takes effect at once for modules that aren't loaded. Mac-formatted (HFS) disks can no longer be read here."),
+        control("usb-storage", "Kernel", "USB drives and sticks plugged into this server aren't recognised.",
+                [f"Writes {MODPROBE_USB}: usb-storage, uas"], (), MODPROBE_USB.exists(),
+                host or ("A USB drive is in use now. Unplug it and restart first." if in_use & set(USB_MODULES) else ""),
+                "USB backup drives stop working too. Keyboards and other USB devices aren't affected.", recommended=False, on=MODPROBE_USB.exists(), alone=True),
+        control("integrity", "Services", "Once a week, installed program files are compared with the packages they came from, and any that differ are listed on the Overview.",
+                [f"Adds {INTEGRITY_UNIT}.timer (weekly, at the lowest priority)", "Runs the first check now, in the background; it takes a few minutes"],
+                (), (UNITS / f"{INTEGRITY_UNIT}.timer").exists(), "" if has_systemd() and shutil.which("dpkg") else "This needs systemd and dpkg.",
+                "Settings files are left out. A new difference is also sent as an alert when notifications are on.", recommended=False,
+                on=(UNITS / f"{INTEGRITY_UNIT}.timer").exists()),
+        control("signin-alerts", "Sign-in protection", "Sends an alert when root signs in (SSH or Cockpit), when an account's SSH keys are added or changed, and when a new account gets full root rights.",
+                [f"Adds {WATCH_UNIT}.timer (every 5 minutes)", "Alerts go through Updates' notifications, under Security"],
+                (), (UNITS / f"{WATCH_UNIT}.timer").exists(), "" if (UNITS / f"{WATCH_UNIT}.timer").exists() else (notify_ready() if has_systemd() else "This needs systemd."),
+                "An alert arrives within 5 minutes of the event. What is in place now is taken as the starting point.", recommended=False,
+                on=(UNITS / f"{WATCH_UNIT}.timer").exists()),
+    ]
+
+
+# ---------- Emergency lockdown: everything closed but Tailscale and Cockpit, through the firewall's own rules ----------
+
+def lockdown_saved():
+    """What was in place before the lockdown, kept inside the firewall's own rules file so the 60-second undo covers it."""
+    saved = read_json(NSG_FILE, {}).get("lockdown")
+    return saved if isinstance(saved, dict) and isinstance(saved.get("rules"), list) else None
+
+
+def lockdown_rules(rules, cockpit):
+    """The rules while locked down: inbound Allow and Limit rules off, the two lockdown rules first, the rest as it was."""
+    kept = [dict(rule, enabled=False) if rule["direction"] == "inbound" and rule["action"] in ("allow", "limit") else rule
+            for rule in rules if not rule["name"].startswith("Lockdown-")]
+    used = {rule["priority"] for rule in kept if rule["direction"] == "inbound"}
+    free = [number for number in range(100, 4097) if number not in used][:2]
+    if len(free) < 2:
+        raise RuntimeError("There is no free priority for the lockdown rules.")
+    base = {"direction": "inbound", "action": "allow", "iface": "", "sourcePorts": "*", "destination": {"kind": "any"}, "enabled": True, "log": ""}
+    return kept + [
+        nsg_rule_clean({**base, "name": "Lockdown-Tailscale", "priority": free[0], "protocol": "any", "source": {"kind": "tag", "tag": "Tailscale"},
+                        "destinationPorts": "*", "description": "Emergency lockdown: anything from your tailnet"}, kept),
+        nsg_rule_clean({**base, "name": "Lockdown-Cockpit", "priority": free[1], "protocol": "tcp", "source": {"kind": "any"},
+                        "destinationPorts": str(cockpit), "description": "Emergency lockdown: Cockpit itself"}, kept + [{"name": "Lockdown-Tailscale", "direction": "inbound", "priority": free[0]}]),
+    ]
+
+
+def stays_in_lockdown(spec):
+    """Whether a ufw rule made outside Security stays during a lockdown: anything but an inbound allow."""
+    rule = ufw_rule_parse("ufw " + spec) or {}
+    return bool(rule.get("route")) or rule.get("direction") == "out" or rule.get("action") in ("deny", "reject")
+
+
+def lockdown_apply():
+    if not shutil.which("ufw") or not ufw_active():
+        raise RuntimeError("The firewall is off. Turn it on in Security > Firewall first.")
+    if lockdown_saved() is not None:
+        raise RuntimeError("This server is already locked down.")
+
+    def change():
+        rules = nsg_data()["rules"]
+        others = [spec for spec in ufw_added() if not is_nsg(spec)]
+        incoming = ufw_defaults()["incoming"]
+        new = lockdown_rules(rules, cockpit_port())
+        applied = nsg_apply(new, rules, keep_others=[spec for spec in others if stays_in_lockdown(spec)])
+        save_nsg({"rules": new, "lockdown": {"rules": rules, "others": others, "incoming": incoming, "at": int(time.time())}})
+        if incoming != "deny":
+            ufw("default", "deny", "incoming")
+        return {"locked": True, **applied}
+    return with_rollback("lockdown", change)
+
+
+def lockdown_undo():
+    saved = lockdown_saved()
+    if saved is None:
+        raise RuntimeError("This server isn't locked down.")
+
+    def change():
+        now = [spec for spec in ufw_added() if not is_nsg(spec)]
+        back = now + [spec for spec in saved.get("others", []) if isinstance(spec, str) and spec not in now]
+        applied = nsg_apply(saved["rules"], nsg_data()["rules"], keep_others=back)
+        save_nsg({"rules": saved["rules"], "lockdown": None})
+        if saved.get("incoming") in ("allow", "reject"):
+            ufw("default", saved["incoming"], "incoming")
+        return {"locked": False, **applied}
+    return with_rollback("lockdown undone", change)
+
+
+APPLY = {"fail2ban": fail2ban_apply, "kernel": kernel_apply, "auditd": auditd_apply, "lockdown": lockdown_apply,
+         "cockpit-signin": cockpit_signin_apply, "cockpit-idle": cockpit_idle_apply, "sudo-password": sudo_apply,
+         "password-quality": password_apply, "modules": modules_apply, "usb-storage": usb_apply, "integrity": integrity_apply,
+         "signin-alerts": alerts_apply}
+UNDO = {"fail2ban": fail2ban_undo, "kernel": kernel_undo, "auditd": auditd_undo, "lockdown": lockdown_undo,
+        "cockpit-signin": cockpit_signin_undo, "cockpit-idle": cockpit_idle_undo, "sudo-password": sudo_undo,
+        "password-quality": password_undo, "modules": lambda: MODPROBE_FILE.unlink(missing_ok=True),
+        "usb-storage": lambda: MODPROBE_USB.unlink(missing_ok=True), "integrity": integrity_undo, "signin-alerts": alerts_undo}
 
 
 def controls_apply(request):
@@ -788,11 +1368,12 @@ def controls_apply(request):
         try:
             detail = lock_empty() if i == "lock-empty" else APPLY[i]()
             results.append({"id": i, "ok": True})
-            log_change(f"applied {CONTROL_TITLES[i]}", "\n".join(state[i]["changes"]) + (f"\nLocked: {', '.join(detail)}" if isinstance(detail, list) else ""))
+            log_change(f"applied {CONTROL_TITLES[i]}", "\n".join(state[i]["changes"]) + (f"\n{'Locked' if i == 'lock-empty' else 'Files changed' if i == 'sudo-password' else 'Left alone, in use here'}: {', '.join(detail) or 'none'}"
+                                                                                       if isinstance(detail, list) else ""))
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
             results.append({"id": i, "ok": False, "error": str(e)})
             log_change(f"couldn't apply {CONTROL_TITLES[i]}", str(e))
-    return {"results": results, "pending": ssh_pending()}
+    return {"results": results, "pending": ssh_pending(), "firewallPending": rollback_pending() if "lockdown" in ids else None}
 
 
 def controls_undo(request):
@@ -806,7 +1387,7 @@ def controls_undo(request):
     else:
         UNDO[ident]()
     log_change(f"undid {CONTROL_TITLES[ident]}", f"{CONTROL_TITLES[ident]} is back as it was before Security changed it.")
-    return {"undone": ident, "pending": ssh_pending()}
+    return {"undone": ident, "pending": ssh_pending(), "firewallPending": rollback_pending() if ident == "lockdown" else None}
 
 
 # ---------- Firewall: ufw as NSG-style security rules (moved here from Network in 0.3.0) ----------
@@ -1666,6 +2247,12 @@ def nsg_data():
 
 
 def save_nsg(data):
+    # What an emergency lockdown saved rides along with every change to the rules, until its undo passes None.
+    data = dict(data)
+    if "lockdown" not in data:
+        data["lockdown"] = read_json(NSG_FILE, {}).get("lockdown")
+    if data["lockdown"] is None:
+        del data["lockdown"]
     NSG_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
     temp = NSG_FILE.with_suffix(".tmp")
     temp.write_text(json.dumps(data, indent=1))
@@ -2196,6 +2783,7 @@ def main(args):
     if os.geteuid() != 0:
         raise RuntimeError("This needs administrative access.")
     commands = {"checks": checks, "about": about, "migrate": migrate, "logs-info": logs_info, "logs-clear": logs_clear,
+                "integrity-scan": integrity_scan, "watch": watch,
                 "controls": controls_state, "ssh-keep": ssh_keep, "ssh-revert": ssh_revert,
                 "firewall": firewall_status, "firewall-ports": firewall_ports, "firewall-disable": firewall_disable, "firewall-install": firewall_install,
                 "firewall-confirm": firewall_confirm, "firewall-revert": firewall_revert, "firewall-counters-reset": counters_reset}

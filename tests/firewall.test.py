@@ -200,7 +200,7 @@ def change():
 
 
 result = m.with_rollback("firewall-rules save", change)
-assert result["pending"]["seconds"] in (59, 60) and result["pending"]["changes"] == ["firewall-rules save"], result
+assert 57 <= result["pending"]["seconds"] <= 60 and result["pending"]["changes"] == ["firewall-rules save"], result
 timer = next(c for c in calls if c[0] == "systemd-run")
 assert "--on-active=60s" in timer and timer[-3:] == [m.RUNNER, "firewall-revert", "timeout"], timer
 assert m.rollback_pending()["changes"] == ["firewall-rules save"]

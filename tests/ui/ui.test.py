@@ -99,6 +99,8 @@ window.stubSpawn = (argv, input, opts) => {
         if (cmd === "firewall-confirm" || cmd === "firewall-revert") { (window.changes = window.changes || []).push({c: cmd, req: {}}); delete FW.pending; return JSON.stringify({kept: true}); }
         if (cmd === "firewall-rules") { (window.changes = window.changes || []).push({c: cmd, req}); return JSON.stringify({changed: "done"}); }
         if (cmd === "controls") return JSON.stringify(window.controlsReply);
+        if (cmd === "apply" && JSON.parse(input).ids.includes("lockdown")) { window.applied = ["lockdown"]; FW.pending = {expires: NOW + 60, seconds: 60, changes: ["lockdown"]};
+            return JSON.stringify({results: [{id: "lockdown", ok: true}], pending: null, firewallPending: FW.pending}); }
         if (cmd === "apply") { window.applied = JSON.parse(input).ids; const ssh = window.applied.some(i => i.startsWith("ssh"));
             window.controlsReply.pending = ssh ? {expires: NOW + 120, seconds: 120, changes: window.applied.filter(i => i.startsWith("ssh"))} : null;
             return JSON.stringify({results: window.applied.map(id => ({id, ok: true})), pending: window.controlsReply.pending}); }
@@ -229,6 +231,27 @@ with tempfile.TemporaryDirectory() as folder:
         page.click(".control-table button:has-text('Undo')")
         page.wait_for_function("window.confirmed && window.confirmed.includes('Undo SSH: safe defaults')", timeout=5000)
         page.wait_for_function("window.undone === 'ssh-defaults'", timeout=5000)
+
+        # The emergency lockdown is applied only by itself: it is never in Lock down's list, and applying it opens the
+        # Firewall page, where the change is kept within its 60 seconds.
+        locked = open_page("""
+            window.controlsReply = {pending: null, keys: ["alice"], environment: {container: false}, controls: [
+                {id: "fail2ban", title: "Block repeated failed sign-ins", area: "Sign-in protection", state: "off", description: "d", changes: ["c"], checks: [], managed: false, available: true, reason: "", warning: "", canUndo: false, recommended: true, alone: false},
+                {id: "lockdown", title: "Emergency lockdown", area: "Firewall", state: "off", description: "Closes this server to everything except Tailscale and Cockpit.", changes: ["Turns off every inbound Allow rule"], checks: [], managed: false, available: true, reason: "", warning: "SSH stops being reachable except over Tailscale.", canUndo: false, recommended: false, alone: true}]};""")
+        locked.goto(f"{base}?n=15#/controls")
+        locked.wait_for_selector(".control-table", timeout=10000)
+        locked.click(".page-head button:has-text('Lock down')")
+        locked.wait_for_selector(".modal .lock-item", timeout=5000)
+        locked.click(".modal button:has-text('Strict')")
+        assert locked.locator(".modal .lock-item").count() == 1 and locked.locator(".modal:has-text('Emergency lockdown')").count() == 0, "never part of Strict"
+        locked.click(".modal button:has-text('Cancel')")
+        locked.click(".control-table tr:has-text('Emergency lockdown') button:has-text('Apply…')")
+        locked.wait_for_selector(".modal .lock-warn:has-text('except over Tailscale')", timeout=5000)
+        locked.click(".modal button:has-text('Apply 1 control')")
+        locked.wait_for_function("location.hash === '#/firewall'", timeout=10000)
+        locked.wait_for_selector(".fw-pending:has-text('Keep these firewall changes?')", timeout=10000)
+        assert locked.evaluate("window.applied") == ["lockdown"]
+        locked.close()
 
         # Logs: changes with details, failed sign-ins and blocked addresses, filtered by type.
         page.goto(f"{base}?n=11#/logs")

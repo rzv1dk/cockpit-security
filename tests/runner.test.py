@@ -43,7 +43,10 @@ sudoers = {"/etc/sudoers": "%sudo ALL=(ALL:ALL) ALL\n# alice ALL=(ALL) NOPASSWD:
 accounts = by_id(m.account_checks(passwd, shadow, sudoers))
 assert accounts["uid0"]["status"] == "fail" and "toor" in accounts["uid0"]["detail"], accounts["uid0"]
 assert accounts["empty-passwords"]["status"] == "fail" and "alice" in accounts["empty-passwords"]["detail"] and "bob" not in accounts["empty-passwords"]["detail"]
-assert accounts["sudo-nopasswd"]["status"] == "warn" and accounts["sudo-nopasswd"]["detail"].count("/etc/sudoers") == 1 and "deploy" in accounts["sudo-nopasswd"]["detail"]
+# A rule for named commands is how programs are let in, and passes; one for every command is the risk.
+assert accounts["sudo-nopasswd"]["status"] == "pass" and "named commands in /etc/sudoers.d/deploy" in accounts["sudo-nopasswd"]["detail"]
+every = by_id(m.account_checks(passwd, shadow, {**sudoers, "/etc/sudoers.d/90-cloud": "ubuntu ALL=(ALL) NOPASSWD:ALL\nDefaults:ubuntu !requiretty\n"}))
+assert every["sudo-nopasswd"]["status"] == "warn" and "/etc/sudoers.d/90-cloud" in every["sudo-nopasswd"]["detail"] and "deploy" not in every["sudo-nopasswd"]["detail"]
 clean = by_id(m.account_checks("root:x:0:0::/root:/bin/bash\n", "root:*:1:::::::\n", {"/etc/sudoers": "%sudo ALL=(ALL:ALL) ALL\n"}))
 assert all(c["status"] == "pass" for c in clean.values()), clean
 assert by_id(m.account_checks("", None, {}))["empty-passwords"]["status"] == "info", "an unreadable /etc/shadow isn't a pass"
