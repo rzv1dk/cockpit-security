@@ -128,7 +128,8 @@ function changesList(control) {
 
 /* Lock down: choose controls, see what each changes, apply them together. preselect: control ids (else the recommended ones). */
 function openLockdown(preselect) {
-    const all = (S.controls?.controls || []).filter(c => c.available && (preselect ? preselect.includes(c.id) : c.state === "off"));
+    // A control marked alone (the emergency lockdown, blocking USB storage) is only ever applied by itself, from its own row.
+    const all = (S.controls?.controls || []).filter(c => c.available && (preselect ? preselect.includes(c.id) : c.state === "off" && !c.alone));
     if (!all.length) return toast("Every control that applies here is already on.");
     const chosen = new Set(preselect || all.filter(c => c.recommended).map(c => c.id));
     let busy = false;
@@ -159,6 +160,14 @@ function openLockdown(preselect) {
                     const result = await SEC.apply([...chosen]);
                     const failed = result.results.filter(r => !r.ok);
                     setPending(result.pending);
+                    if (result.firewallPending && !failed.length) {
+                        // The lockdown is a firewall change: it is kept, or undone, on the Firewall page within its 60 seconds.
+                        ctl.close();
+                        toast("Locked down. Keep the change here within 60 seconds, or it is undone.");
+                        state.fw = null;
+                        cockpit.location.go(["firewall"]);
+                        return;
+                    }
                     if (failed.length) {
                         ctl.setError(failed.map(r => `${all.find(c => c.id === r.id)?.title || r.id}: ${r.error}`).join(" "));
                         failed.length < result.results.length && toast(`Applied ${result.results.length - failed.length} of ${result.results.length}.`);
@@ -179,7 +188,10 @@ async function undoControl(c) {
         message: `Put this back as it was before Security changed it? ${c.id === "fail2ban" ? "fail2ban is stopped and its jail file removed (the package stays installed)." : c.id === "auditd" ? "auditd is stopped (the package stays installed)." : ""}` });
     if (!yes) return;
     S.busy[`undo-${c.id}`] = true; render();
-    try { const r = await SEC.undo(c.id); setPending(r.pending); toast(`Undid ${c.title}.`) }
+    try {
+        const r = await SEC.undo(c.id); setPending(r.pending); toast(`Undid ${c.title}.`);
+        if (r.firewallPending) { state.fw = null; toast("The lockdown is lifted. Keep the change here within 60 seconds, or it comes back."); cockpit.location.go(["firewall"]) }
+    }
     catch (e) { toast(e.message, true) }
     delete S.busy[`undo-${c.id}`];
     void reloadAll();
@@ -189,7 +201,7 @@ PAGES.controls = () => {
     const data = S.controls;
     const head = pageHead("Controls", "The changes Security can make. Each one fixes one or more checks on the Overview.",
         button("Lock down…", () => openLockdown(), { kind: "primary", ic: "lock",
-            disabled: !(data?.controls || []).some(c => c.available && c.state === "off") }));
+            disabled: !(data?.controls || []).some(c => c.available && c.state === "off" && !c.alone) }));
     if (!data) return [head, S.err.controls ? banner("bad", "warn", S.err.controls) : loading()];
     return [head,
         data.environment?.container ? banner("info", "info", h("b", {}, "This server is a container. "), "Kernel protections and auditing belong to the machine it runs on, so they can't be applied here.") : null,
@@ -204,7 +216,7 @@ PAGES.controls = () => {
                 h("td", { class: "act" },
                     c.available && c.state !== "on" ? button("Apply…", () => openLockdown([c.id]), { kind: "primary" }) : null,
                     c.canUndo ? button(S.busy[`undo-${c.id}`] ? "Undoing…" : "Undo", () => void undoControl(c), { disabled: S.busy[`undo-${c.id}`] }) : null)))))),
-        h("p", { class: "help" }, "The firewall has its own page here. Automatic security updates are turned on in Updates > Automatic Updates, and restarts done from Cockpit's Overview. Extra root accounts, sudo rules and AppArmor are left for you to change by hand."),
+        h("p", { class: "help" }, "The firewall has its own page here. Automatic security updates are turned on in Updates > Automatic Updates, and restarts done from Cockpit's Overview. Extra root accounts, sudo rules for named commands and AppArmor are left for you to change by hand."),
     ];
 };
 

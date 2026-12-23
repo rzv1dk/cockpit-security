@@ -44,6 +44,7 @@ jobs:
           python3 tests/runner.test.py
           python3 tests/logs.test.py
           python3 tests/firewall.test.py
+          python3 tests/controls.test.py
       - name: Browser tests
         run: |
           pip install --quiet playwright
